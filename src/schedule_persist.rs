@@ -573,3 +573,682 @@ pub(crate) fn overdue_cron_job(entry: &PersistedCron) -> tttt_scheduler::CronJob
         next_fire: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tttt_pty::{MockPty, PtySession};
+    use tttt_scheduler::{BusyPolicy, SchedulerEvent};
+
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn sessions_with(entries: &[(&str, &str)]) -> Arc<Mutex<SessionManager<MockPty>>> {
+        let mut mgr = SessionManager::new();
+        for (id, command) in entries {
+            let session = PtySession::new(
+                id.to_string(),
+                MockPty::new(80, 24),
+                command.to_string(),
+                80,
+                24,
+            );
+            mgr.add_session(session).unwrap();
+        }
+        Arc::new(Mutex::new(mgr))
+    }
+
+    fn future_reminder(id: &str, in_secs: i64) -> PersistedReminder {
+        PersistedReminder {
+            id: id.to_string(),
+            message: format!("message {id}"),
+            session_id: None,
+            session_command: None,
+            fire_at_unix: (now_unix() as i64 + in_secs) as u64,
+        }
+    }
+
+    fn write_state_file(path: &Path, state: &PersistedState) {
+        std::fs::write(path, serde_json::to_string_pretty(state).unwrap()).unwrap();
+    }
+
+    // --- startup mode decision ---
+
+    #[test]
+    fn startup_mode_disabled_fresh_or_reload() {
+        assert_eq!(startup_mode(None, false), PersistStartup::Disabled);
+        assert_eq!(startup_mode(None, true), PersistStartup::Disabled);
+        assert_eq!(startup_mode(Some(Path::new("/tmp/s.json")), false), PersistStartup::Fresh);
+        // After an execv reload the SavedState wins: the file is not read.
+        assert_eq!(startup_mode(Some(Path::new("/tmp/s.json")), true), PersistStartup::Reload);
+    }
+
+    // --- save + load round trip through the real file ---
+
+    #[test]
+    fn save_and_load_round_trip_keeps_ids_messages_session_if_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+
+        // Build a live set and write it.
+        {
+            let mut s = sched.lock().unwrap();
+            let e = Instant::now();
+            s.add_reminder("hello".into(), Some("pty-1".into()), e + Duration::from_secs(120));
+            s.add_reminder("plain".into(), None, e + Duration::from_secs(240));
+            s.add_cron("*/5".into(), "check x".into(), Some("pty-1".into()), BusyPolicy::Wait, e)
+                .unwrap();
+        }
+        let mut handle: Option<PersistHandle> = PersistHandle::acquire(&path);
+        maybe_write_state(&mut handle, &sched, &sessions, &[]);
+        assert!(path.exists(), "state file must be written");
+        // Release the writer's flock before the fresh-start setup takes it.
+        drop(handle);
+
+        // The persisted entries carry the target session's command.
+        let written: PersistedState = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.reminders.len(), 2);
+        assert_eq!(written.crons.len(), 1);
+        assert_eq!(written.reminders[0].session_command, Some("claude".into()));
+        assert_eq!(written.reminders[1].session_command, None);
+        assert_eq!(written.crons[0].session_command, Some("claude".into()));
+        assert_eq!(written.crons[0].if_busy, BusyPolicy::Wait);
+
+        // A fresh start with the same sessions restores everything with the
+        // same ids.
+        let sched2 = Arc::new(Mutex::new(Scheduler::new()));
+        let setup = setup_persistence(Some(&path), false, &sched2, &sessions, 3600);
+        assert!(setup.handle.is_some());
+        assert!(setup.pending.is_empty(), "future entries are not pending");
+        {
+            let s = sched2.lock().unwrap();
+            assert_eq!(s.reminder_count(), 2);
+            assert_eq!(s.cron_count(), 1);
+            let now = Instant::now();
+            let reminders = s.list_reminders(now);
+            let by_id: std::collections::HashMap<&str, &str> = reminders
+                .iter()
+                .map(|(r, _)| (r.id.as_str(), r.message.as_str()))
+                .collect();
+            assert_eq!(by_id.get("reminder-1").copied(), Some("hello"));
+            assert_eq!(by_id.get("reminder-2").copied(), Some("plain"));
+            let r1 = reminders.iter().find(|(r, _)| r.id == "reminder-1").unwrap();
+            assert_eq!(r1.0.session_id, Some("pty-1".into()));
+            let cron = s.list_cron()[0];
+            assert_eq!(cron.id, "cron-1");
+            assert_eq!(cron.expression, "*/5");
+            assert_eq!(cron.command, "check x");
+            assert_eq!(cron.session_id, Some("pty-1".into()));
+            assert_eq!(cron.if_busy, BusyPolicy::Wait);
+        }
+    }
+
+    // --- no flag -> no file written ---
+
+    #[test]
+    fn no_state_file_flag_means_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        {
+            let mut s = sched.lock().unwrap();
+            let e = Instant::now();
+            s.add_reminder("x".into(), None, e + Duration::from_secs(60));
+            s.add_cron("10s".into(), "y".into(), None, BusyPolicy::Drop, e).unwrap();
+        }
+        let setup = setup_persistence(None, false, &sched, &sessions, 3600);
+        assert!(setup.handle.is_none());
+        assert!(setup.pending.is_empty());
+        // Even an explicit write attempt with no handle is a no-op.
+        let mut handle: Option<PersistHandle> = None;
+        maybe_write_state(&mut handle, &sched, &sessions, &[]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no files at all");
+    }
+
+    // --- late reminder: fires once, with the [late] prefix ---
+
+    #[test]
+    fn late_reminder_is_queued_once_with_late_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        write_state_file(
+            &path,
+            &PersistedState {
+                version: STATE_VERSION,
+                next_reminder_id: 2,
+                next_cron_id: 1,
+                reminders: vec![PersistedReminder {
+                    id: "reminder-1".into(),
+                    message: "launch the GPU job".into(),
+                    session_id: Some("pty-1".into()),
+                    session_command: Some("claude".into()),
+                    fire_at_unix: now_unix() - 1800, // 30 min late, within max
+                }],
+                crons: vec![],
+            },
+        );
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        assert_eq!(setup.pending.len(), 1, "queued exactly once");
+        let entry = match &setup.pending[0] {
+            PendingStartupItem::LateReminder { entry, lateness_secs } => {
+                assert!((1798..=1802).contains(lateness_secs));
+                entry.clone()
+            }
+            other => panic!("expected LateReminder, got {other:?}"),
+        };
+        // Not auto-fired: nothing in the scheduler.
+        assert_eq!(sched.lock().unwrap().reminder_count(), 0);
+
+        // The delivered message carries BOTH the lateness and the original
+        // due time, then the original message.
+        let event = late_reminder_event(&entry, 13 * 3600 + 2 * 60);
+        match &event {
+            SchedulerEvent::ReminderFired(r) => {
+                assert_eq!(r.id, "reminder-1");
+                assert!(r.message.starts_with("[late 13h02m, was due "), "prefix format: {}", r.message);
+                assert!(r.message.contains("was due 20"), "contains a plausible due time");
+                assert!(r.message.ends_with("launch the GPU job"));
+                assert_eq!(r.session_id, Some("pty-1".into()));
+            }
+            other => panic!("expected ReminderFired, got {other:?}"),
+        }
+
+        // While pending, the entry stays in the file with its ORIGINAL due
+        // time, so a crash before delivery re-classifies it the same way.
+        let mut handle: Option<PersistHandle> = PersistHandle::acquire(&path);
+        let sched2 = Arc::new(Mutex::new(Scheduler::new()));
+        maybe_write_state(&mut handle, &sched2, &sessions, &setup.pending);
+        let written: PersistedState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.reminders.len(), 1);
+        assert_eq!(written.reminders[0].fire_at_unix, now_unix() - 1800);
+    }
+
+    #[test]
+    fn lateness_and_due_formats_match_the_brief_example() {
+        assert_eq!(format_lateness(13 * 3600 + 2 * 60), "13h02m");
+        assert_eq!(format_lateness(5 * 60 + 3), "5m03s");
+        assert_eq!(format_lateness(45), "45s");
+        let prefix = late_prefix(13 * 3600 + 2 * 60, 1_760_000_000);
+        assert!(prefix.starts_with("[late 13h02m, was due "), "{prefix}");
+        assert!(prefix.ends_with("] "));
+    }
+
+    // --- overdue cron fires once, not N times (10 s interval down 1 h) ---
+
+    #[test]
+    fn overdue_ten_second_cron_down_an_hour_queues_exactly_one_fire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        write_state_file(
+            &path,
+            &PersistedState {
+                version: STATE_VERSION,
+                next_reminder_id: 1,
+                next_cron_id: 2,
+                reminders: vec![],
+                crons: vec![PersistedCron {
+                    id: "cron-1".into(),
+                    expression: "10s".into(),
+                    command: "ping".into(),
+                    session_id: None,
+                    session_command: None,
+                    if_busy: BusyPolicy::Drop,
+                    next_fire_unix: now_unix() - 3600, // 360 intervals missed
+                }],
+            },
+        );
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        assert_eq!(setup.pending.len(), 1, "one catch-up fire, never a storm");
+        assert!(matches!(setup.pending[0], PendingStartupItem::OverdueCron { .. }));
+        // It is not scheduled yet: the caller fires it once after the grace.
+        assert_eq!(sched.lock().unwrap().cron_count(), 0);
+
+        // Simulate the delivery path: fire once, then re-arm, then confirm
+        // the cron continues on its interval without bursting.
+        let entry = match &setup.pending[0] {
+            PendingStartupItem::OverdueCron { entry } => entry.clone(),
+            _ => unreachable!(),
+        };
+        let job = overdue_cron_job(&entry);
+        {
+            let mut s = sched.lock().unwrap();
+            let e = Instant::now();
+            // The single catch-up fire is delivered by the caller (the
+            // pending item); arming schedules the NEXT fire one interval out.
+            s.arm_cron(job, e).unwrap();
+            assert!(s.tick(e + Duration::from_secs(1)).is_empty());
+            assert_eq!(s.tick(e + Duration::from_secs(10)).len(), 1);
+            assert!(s.tick(e + Duration::from_secs(15)).is_empty());
+            assert_eq!(s.tick(e + Duration::from_secs(22)).len(), 1);
+        }
+    }
+
+    // --- reminder beyond --late-reminder-max: single [missed while down] inject ---
+
+    #[test]
+    fn reminder_beyond_late_max_is_not_fired_and_reported_in_one_inject() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        write_state_file(
+            &path,
+            &PersistedState {
+                version: STATE_VERSION,
+                next_reminder_id: 3,
+                next_cron_id: 1,
+                reminders: vec![
+                    PersistedReminder {
+                        id: "reminder-1".into(),
+                        message: "check GPUs".into(),
+                        session_id: Some("pty-1".into()),
+                        session_command: Some("claude".into()),
+                        fire_at_unix: now_unix() - 7200,
+                    },
+                    PersistedReminder {
+                        id: "reminder-2".into(),
+                        message: "ping bob".into(),
+                        session_id: None,
+                        session_command: None,
+                        fire_at_unix: now_unix() - 100_000,
+                    },
+                    // A future one, unaffected by the missed ones.
+                    future_reminder("reminder-3", 300),
+                ],
+                crons: vec![],
+            },
+        );
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        // The two too-late reminders are NOT queued as fires and NOT in the
+        // scheduler; the future one is.
+        assert_eq!(sched.lock().unwrap().reminder_count(), 1);
+        assert!(!setup
+            .pending
+            .iter()
+            .any(|i| matches!(i, PendingStartupItem::LateReminder { .. })));
+        // ONE combined inject naming both ids and messages.
+        let summaries: Vec<&PendingStartupItem> = setup
+            .pending
+            .iter()
+            .filter(|i| matches!(i, PendingStartupItem::MissedSummary { .. }))
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        match summaries[0] {
+            PendingStartupItem::MissedSummary { text, target } => {
+                assert!(text.starts_with("[missed while down] "), "{text}");
+                assert!(text.contains("reminder-1"), "{text}");
+                assert!(text.contains("check GPUs"), "{text}");
+                assert!(text.contains("reminder-2"), "{text}");
+                assert!(text.contains("ping bob"), "{text}");
+                assert_eq!(target.as_deref(), Some("pty-1"));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // --- session command mismatch ---
+
+    #[test]
+    fn session_command_mismatch_misses_reminder_and_sessions_none_for_cron() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        // pty-1 still exists but runs something else now.
+        let sessions = sessions_with(&[("pty-1", "bash")]);
+        write_state_file(
+            &path,
+            &PersistedState {
+                version: STATE_VERSION,
+                next_reminder_id: 2,
+                next_cron_id: 2,
+                reminders: vec![PersistedReminder {
+                    id: "reminder-1".into(),
+                    message: "aimed at sonnet".into(),
+                    session_id: Some("pty-1".into()),
+                    session_command: Some("sonnet".into()),
+                    fire_at_unix: now_unix() - 60, // late but within max
+                }],
+                crons: vec![PersistedCron {
+                    id: "cron-1".into(),
+                    expression: "30s".into(),
+                    command: "tick".into(),
+                    session_id: Some("pty-1".into()),
+                    session_command: Some("sonnet".into()),
+                    if_busy: BusyPolicy::Drop,
+                    next_fire_unix: now_unix() - 10,
+                }],
+            },
+        );
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        // The mismatched reminder is treated as missed, not fired.
+        assert!(!setup
+            .pending
+            .iter()
+            .any(|i| matches!(i, PendingStartupItem::LateReminder { .. })));
+        let summary = setup
+            .pending
+            .iter()
+            .find_map(|i| match i {
+                PendingStartupItem::MissedSummary { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("mismatched reminder appears in the missed inject");
+        assert!(summary.contains("reminder-1"), "{summary}");
+        assert!(summary.contains("aimed at sonnet"), "{summary}");
+        // The mismatched cron fires like session None (first session).
+        let cron = setup
+            .pending
+            .iter()
+            .find_map(|i| match i {
+                PendingStartupItem::OverdueCron { entry } => Some(entry.clone()),
+                _ => None,
+            })
+            .expect("overdue cron still queued");
+        assert_eq!(cron.session_id, None, "cron falls back to session None");
+        assert_eq!(cron.id, "cron-1");
+    }
+
+    #[test]
+    fn session_missing_behaves_like_none_not_mismatch() {
+        let mut command_of = |id: &str| -> Option<String> {
+            match id {
+                "pty-1" => Some("claude".into()),
+                _ => None,
+            }
+        };
+        // Session gone entirely: NOT a mismatch (falls back like None).
+        assert!(!session_identity_changed(
+            &Some("pty-9".into()),
+            &Some("sonnet".into()),
+            &mut command_of
+        ));
+        // Same session, same command: fine.
+        assert!(!session_identity_changed(
+            &Some("pty-1".into()),
+            &Some("claude".into()),
+            &mut command_of
+        ));
+        // Same session, different command: mismatch.
+        assert!(session_identity_changed(
+            &Some("pty-1".into()),
+            &Some("sonnet".into()),
+            &mut command_of
+        ));
+        // No saved command (older entries): nothing to compare.
+        assert!(!session_identity_changed(&Some("pty-1".into()), &None, &mut command_of));
+        // No target session: never a mismatch.
+        assert!(!session_identity_changed(&None, &Some("x".into()), &mut command_of));
+    }
+
+    // --- id counters continue above loaded ids (file-level) ---
+
+    #[test]
+    fn id_counters_continue_above_loaded_ids_after_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        write_state_file(
+            &path,
+            &PersistedState {
+                version: STATE_VERSION,
+                next_reminder_id: 1, // stale on purpose
+                next_cron_id: 1,     // stale on purpose
+                reminders: vec![future_reminder("reminder-5", 120)],
+                crons: vec![PersistedCron {
+                    id: "cron-3".into(),
+                    expression: "1m".into(),
+                    command: "c".into(),
+                    session_id: None,
+                    session_command: None,
+                    if_busy: BusyPolicy::Drop,
+                    next_fire_unix: now_unix() + 60,
+                }],
+            },
+        );
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        assert!(setup.pending.is_empty());
+        let e = Instant::now();
+        let mut s = sched.lock().unwrap();
+        assert_eq!(
+            s.add_reminder("new".into(), None, e + Duration::from_secs(30)),
+            "reminder-6",
+            "counter continues above the loaded id despite the stale file counter"
+        );
+        assert_eq!(
+            s.add_cron("10s".into(), "n".into(), None, BusyPolicy::Drop, e).unwrap(),
+            "cron-4"
+        );
+    }
+
+    // --- corrupt file -> .bad rename + empty start ---
+
+    #[test]
+    fn corrupt_state_file_is_renamed_bad_and_start_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "{{{ not json at all").unwrap();
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        assert!(setup.handle.is_some());
+        assert!(setup.pending.is_empty());
+        {
+            let s = sched.lock().unwrap();
+            assert_eq!(s.reminder_count(), 0);
+            assert_eq!(s.cron_count(), 0);
+        }
+        // The original file is gone; a .bad-<epoch> copy exists.
+        assert!(!path.exists());
+        let bad: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("state.json.bad-"))
+            .collect();
+        assert_eq!(bad.len(), 1, "exactly one .bad-<epoch> copy: {bad:?}");
+        let contents = std::fs::read_to_string(dir.path().join(&bad[0])).unwrap();
+        assert_eq!(contents, "{{{ not json at all");
+    }
+
+    #[test]
+    fn missing_state_file_starts_empty_without_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        assert!(setup.handle.is_some());
+        assert!(setup.pending.is_empty());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the .lock file");
+    }
+
+    // --- lock held -> run without persistence ---
+
+    #[test]
+    fn held_lock_disables_persistence_without_crashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        // Another instance holds the lock.
+        let _other = PersistHandle::acquire(&path).expect("first acquire succeeds");
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        assert!(setup.handle.is_none(), "second instance runs without persistence");
+        assert!(setup.pending.is_empty());
+        // Nothing is written while disabled.
+        let mut none: Option<PersistHandle> = None;
+        maybe_write_state(&mut none, &sched, &sessions, &[]);
+        assert!(!path.exists());
+
+        // Once the holder goes away, persistence works again.
+        drop(_other);
+        let again = PersistHandle::acquire(&path);
+        assert!(again.is_some(), "lock is released on drop");
+    }
+
+    // --- reload: SavedState wins, file not read, exactly N crons not 2N ---
+
+    #[test]
+    fn reload_with_state_file_flag_does_not_double_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        // A file left over from before the reload, containing 2 crons.
+        write_state_file(
+            &path,
+            &PersistedState {
+                version: STATE_VERSION,
+                next_reminder_id: 1,
+                next_cron_id: 3,
+                reminders: vec![],
+                crons: vec![
+                    PersistedCron {
+                        id: "cron-1".into(),
+                        expression: "10s".into(),
+                        command: "a".into(),
+                        session_id: None,
+                        session_command: None,
+                        if_busy: BusyPolicy::Drop,
+                        next_fire_unix: now_unix() + 30,
+                    },
+                    PersistedCron {
+                        id: "cron-2".into(),
+                        expression: "1m".into(),
+                        command: "b".into(),
+                        session_id: None,
+                        session_command: None,
+                        if_busy: BusyPolicy::Wait,
+                        next_fire_unix: now_unix() + 60,
+                    },
+                ],
+            },
+        );
+
+        // Reload path: lock is taken, but the file is NOT read into the
+        // scheduler.
+        let setup = setup_persistence(Some(&path), true, &sched, &sessions, 3600);
+        assert!(setup.handle.is_some());
+        assert!(setup.pending.is_empty());
+        assert_eq!(sched.lock().unwrap().cron_count(), 0, "file was not read");
+
+        // The execv restore path re-creates the SAME 2 crons from SavedState.
+        {
+            let mut s = sched.lock().unwrap();
+            let now = Instant::now();
+            s.add_cron_with_id("cron-1".into(), "10s".into(), "a".into(), None, BusyPolicy::Drop, now + Duration::from_secs(10)).unwrap();
+            s.add_cron_with_id("cron-2".into(), "1m".into(), "b".into(), None, BusyPolicy::Wait, now + Duration::from_secs(60)).unwrap();
+        }
+        assert_eq!(sched.lock().unwrap().cron_count(), 2);
+
+        // The state file is then rewritten FROM the restored set: still
+        // exactly 2 crons, never 4. Reuse the setup's handle — the lock is
+        // already ours.
+        let mut handle = setup.handle;
+        maybe_write_state(&mut handle, &sched, &sessions, &[]);
+        let written: PersistedState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.crons.len(), 2, "not 2N");
+        let ids: std::collections::HashSet<&str> =
+            written.crons.iter().map(|c| c.id.as_str()).collect();
+        assert!(ids.contains("cron-1") && ids.contains("cron-2"));
+        // The rewritten entries are the RESTORED ones (next_fire in the
+        // future), not the stale file entries.
+        assert!(written.crons.iter().all(|c| c.next_fire_unix > now_unix() - 5));
+    }
+
+    // --- startup grace rule ---
+
+    #[test]
+    fn late_fire_waits_for_output_idle_or_the_90_second_cap() {
+        assert_eq!(GRACE_IDLE_SECS, 10);
+        assert_eq!(GRACE_MAX_SECS, 90);
+        let started = Instant::now();
+        let item = |sid: Option<&str>| -> PendingStartupItem {
+            PendingStartupItem::LateReminder {
+                entry: PersistedReminder {
+                    id: "reminder-1".into(),
+                    message: "m".into(),
+                    session_id: sid.map(str::to_string),
+                    session_command: None,
+                    fire_at_unix: now_unix() - 30,
+                },
+                lateness_secs: 30,
+            }
+        };
+
+        // Not ready: session exists but was outputting 3 s ago.
+        let (waiting, ready) =
+            split_ready(vec![item(Some("pty-1"))], Instant::now(), started, |_| Some(3.0));
+        assert!(waiting.len() == 1 && ready.is_empty());
+
+        // Ready: output-idle for 10 s.
+        let (waiting, ready) =
+            split_ready(vec![item(Some("pty-1"))], Instant::now(), started, |_| Some(10.0));
+        assert!(waiting.is_empty() && ready.len() == 1);
+
+        // Not ready: target session does not exist yet, before the cap.
+        let (waiting, ready) =
+            split_ready(vec![item(Some("pty-1"))], Instant::now(), started, |_| None);
+        assert!(waiting.len() == 1 && ready.is_empty());
+
+        // Hard cap: 90 s after start, delivered even if never idle.
+        let later = started + Duration::from_secs(90);
+        let (waiting, ready) = split_ready(vec![item(Some("pty-1"))], later, started, |_| None);
+        assert!(waiting.is_empty() && ready.len() == 1);
+
+        // First-session fallback (target None) uses the fallback session's
+        // idle time, whatever the closure reports.
+        let (waiting, ready) =
+            split_ready(vec![item(None)], Instant::now(), started, |_| Some(11.0));
+        assert!(waiting.is_empty() && ready.len() == 1);
+
+        // Overdue crons and the missed summary obey the same grace.
+        let cron_item = PendingStartupItem::OverdueCron {
+            entry: PersistedCron {
+                id: "cron-1".into(),
+                expression: "10s".into(),
+                command: "c".into(),
+                session_id: None,
+                session_command: None,
+                if_busy: BusyPolicy::Drop,
+                next_fire_unix: now_unix() - 5,
+            },
+        };
+        let summary_item = PendingStartupItem::MissedSummary {
+            text: "[missed while down] reminder-9 (x)".into(),
+            target: Some("pty-1".into()),
+        };
+        let (waiting, ready) = split_ready(
+            vec![cron_item.clone(), summary_item.clone()],
+            Instant::now(),
+            started,
+            |_| Some(1.0),
+        );
+        assert_eq!(waiting.len(), 2);
+        let (waiting, ready) =
+            split_ready(vec![cron_item, summary_item], Instant::now(), started, |_| Some(30.0));
+        assert!(waiting.is_empty() && ready.len() == 2);
+    }
+}
