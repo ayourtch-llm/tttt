@@ -75,10 +75,24 @@ pub struct Config {
     pub token: Option<String>,
 
     /// File whose instructions are injected into the root agent once it is
-    /// ready after a fresh start (e.g. a handoff.md). The agent is asked to
+    /// ready after a fresh start (e.g. handoff.md). The agent is asked to
     /// read the file; staleness handling belongs in the file's own text.
     #[serde(default)]
     pub inject_file: Option<PathBuf>,
+
+    /// Opt-in path for persisting the cron/reminder set across full restarts
+    /// (`--state-file`). `None` keeps the old in-memory-only behaviour.
+    #[serde(default)]
+    pub state_file: Option<PathBuf>,
+
+    /// Reminders later than this many seconds (due while tttt was down) are
+    /// not fired; they are reported in one "[missed while down]" inject.
+    #[serde(default = "default_late_reminder_max")]
+    pub late_reminder_max: u64,
+}
+
+fn default_late_reminder_max() -> u64 {
+    3600
 }
 
 impl Default for Config {
@@ -107,6 +121,8 @@ impl Default for Config {
             htpasswd: None,
             token: None,
             inject_file: None,
+            state_file: None,
+            late_reminder_max: default_late_reminder_max(),
         }
     }
 }

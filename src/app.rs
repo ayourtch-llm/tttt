@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::injected_enter::PendingEnter;
 use crate::pending_input::{PendingInput, SchedulerInputConfig};
-use crate::reload::{self, SavedState, SavedSession, SavedCronJob, SavedWatcher};
+use crate::reload::{self, SavedState, SavedSession, SavedCronJob, SavedReminder, SavedWatcher};
+use crate::schedule_persist::{self, PendingStartupItem, PersistSetup};
 use crossterm::{
     event::{DisableMouseCapture, EnableMouseCapture},
     execute,
@@ -699,6 +700,13 @@ pub struct App {
     /// Startup messages (web URL, listener warnings) queued before the root
     /// session exists; injected into the top of the root terminal on flush.
     startup_messages: Vec<String>,
+    /// Opt-in state-file persistence (`--state-file`): the flock handle.
+    /// `None` when disabled or when the lock was held (run without
+    /// persistence).
+    persist: Option<schedule_persist::PersistHandle>,
+    /// Late/overdue fires and the missed summary queued at startup, waiting
+    /// for the startup grace period.
+    pending_startup: Vec<PendingStartupItem>,
     /// Async status/errors posted by the web server thread; drained into
     /// the root terminal by the main loop.
     web_status: Option<crate::web::WebStatus>,
@@ -849,6 +857,8 @@ impl App {
             scheduler_input_config: SchedulerInputConfig::from_env(),
             context_refresh_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             startup_messages: Vec::new(),
+            persist: None,
+            pending_startup: Vec::new(),
             web_status: None,
             web_url: None,
             web_handle: None,
@@ -1013,6 +1023,18 @@ impl App {
         self.sessions.clone()
     }
 
+    /// Get a shared reference to the scheduler (for persistence setup).
+    pub fn shared_scheduler(&self) -> tttt_mcp::SharedScheduler {
+        self.scheduler.clone()
+    }
+
+    /// Install the persistence handle and pending startup items computed by
+    /// `schedule_persist::setup_persistence` (fresh start or reload).
+    pub fn set_persistence(&mut self, setup: PersistSetup) {
+        self.persist = setup.handle;
+        self.pending_startup = setup.pending;
+    }
+
     /// Restore sessions from a SavedState (after execv reload).
     pub fn restore_sessions(&mut self, state: &SavedState) -> Result<(), Box<dyn std::error::Error>> {
         self.restore_sessions_filtered(state, |_| true)
@@ -1119,6 +1141,24 @@ impl App {
             ) {
                 eprintln!("Warning: failed to restore cron job {}: {}", job.id, e);
             }
+        }
+    }
+
+    /// Restore pending reminders from saved state, keeping their original ids
+    /// so cancels by id keep working across a reload. Reminders that came due
+    /// during the reload window fire once on the first tick (their wall-clock
+    /// due time is preserved; lateness is at most the reload duration).
+    /// Sessions survive execv, so no session-identity check is needed here.
+    pub fn restore_reminders(&self, reminders: &[reload::SavedReminder]) {
+        let mut sched = self.scheduler.lock().unwrap();
+        for r in reminders {
+            let fire_at = schedule_persist::instant_for_unix(r.fire_at_unix);
+            sched.add_reminder_with_id(
+                r.id.clone(),
+                r.message.clone(),
+                r.session_id.clone(),
+                fire_at,
+            );
         }
     }
 
@@ -1572,6 +1612,23 @@ impl App {
             }).collect()
         };
 
+        // Save pending reminders (previously ephemeral and lost). Fire times
+        // are wall-clock so they stay correct across the execv.
+        let reminders: Vec<SavedReminder> = {
+            let sched = self.scheduler.lock().unwrap();
+            sched
+                .to_persisted()
+                .reminders
+                .into_iter()
+                .map(|r| SavedReminder {
+                    id: r.id,
+                    message: r.message,
+                    session_id: r.session_id,
+                    fire_at_unix: r.fire_at_unix,
+                })
+                .collect()
+        };
+
         // Save notification watchers
         let watchers: Vec<SavedWatcher> = {
             let notif = self.notifications.lock().unwrap();
@@ -1592,6 +1649,7 @@ impl App {
             session_order: self.session_order.clone(),
             next_session_id: self.sessions.lock().unwrap().next_id(),
             cron_jobs,
+            reminders,
             watchers,
             scratchpad: self.scratchpad.lock().unwrap().clone(),
             sidebar_messages: self.sidebar_messages.lock().unwrap().clone(),
@@ -1944,6 +2002,8 @@ impl App {
             let events = self.scheduler.lock().unwrap().tick(std::time::Instant::now());
             for event in events { self.handle_scheduler_event(event); }
             self.drain_deferred_scheduler_events();
+            self.drain_pending_startup();
+            self.maybe_write_state_file();
             self.drain_context_refresh_requests();
         }
 
@@ -3153,9 +3213,99 @@ impl App {
         self.deferred_scheduler_events = still_deferred;
     }
 
+    /// Release pending startup fires (late reminders, overdue crons, the
+    /// missed summary) once the startup grace period passes for their target:
+    /// the session has been output-idle for `GRACE_IDLE_SECS`, or
+    /// `GRACE_MAX_SECS` after start at most.
+    fn drain_pending_startup(&mut self) {
+        if self.pending_startup.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let started = self.server_start_time;
+        let sessions = Arc::clone(&self.sessions);
+        let (waiting, ready) = schedule_persist::split_ready(
+            std::mem::take(&mut self.pending_startup),
+            now,
+            started,
+            |sid| {
+                let mgr = sessions.lock().unwrap();
+                let id = sid
+                    .map(str::to_string)
+                    .or_else(|| mgr.list().first().map(|m| m.id.clone()))?;
+                mgr.get(&id).ok().map(|s| s.idle_seconds())
+            },
+        );
+        self.pending_startup = waiting;
+        if ready.is_empty() {
+            return;
+        }
+        // Consumed pending items must leave the state file.
+        if let Some(handle) = self.persist.as_mut() {
+            handle.dirty = true;
+        }
+        for item in ready {
+            self.deliver_startup_item(item);
+        }
+    }
+
+    /// Deliver one released startup item through the normal scheduler paths.
+    fn deliver_startup_item(&mut self, item: PendingStartupItem) {
+        match item {
+            PendingStartupItem::LateReminder { entry, lateness_secs } => {
+                let _ = self.logger.log_event(&LogEvent::new(
+                    "scheduler".to_string(), LogDirection::Meta,
+                    format!("LATE REMINDER ({}s): {}", lateness_secs, entry.message).into_bytes(),
+                ));
+                let event = schedule_persist::late_reminder_event(&entry, lateness_secs);
+                self.handle_scheduler_event(event);
+            }
+            PendingStartupItem::OverdueCron { entry } => {
+                let _ = self.logger.log_event(&LogEvent::new(
+                    "scheduler".to_string(), LogDirection::Meta,
+                    format!("OVERDUE CRON[{}]: {}", entry.id, entry.command).into_bytes(),
+                ));
+                // Fire exactly once on the normal path (no catch-up storm)...
+                let job = schedule_persist::overdue_cron_job(&entry);
+                self.handle_scheduler_event(SchedulerEvent::CronFired(job.clone()));
+                // ...then continue on its normal interval.
+                if let Err(e) = self.scheduler.lock().unwrap().arm_cron(job, Instant::now()) {
+                    let _ = self.logger.log_event(&LogEvent::new(
+                        "scheduler".to_string(), LogDirection::Meta,
+                        format!("OVERDUE CRON[{}] not re-armed: {}", entry.id, e).into_bytes(),
+                    ));
+                }
+            }
+            PendingStartupItem::MissedSummary { text, target } => {
+                let target = target.or_else(|| self.session_order.first().cloned());
+                if let Some(sid) = target {
+                    let _ = self.logger.log_event(&LogEvent::new(
+                        sid.clone(), LogDirection::Meta,
+                        format!("[MISSED] {}", text).into_bytes(),
+                    ));
+                    self.queue_injection(&sid, &text);
+                }
+            }
+        }
+    }
+
+    /// Rewrite the state file when the cron/reminder set changed (opt-in via
+    /// --state-file; a no-op without the flag or when the lock was held).
+    fn maybe_write_state_file(&mut self) {
+        if self.persist.is_none() {
+            return;
+        }
+        let sched = Arc::clone(&self.scheduler);
+        let sessions = Arc::clone(&self.sessions);
+        let mut handle = self.persist.take();
+        let pending = std::mem::take(&mut self.pending_startup);
+        schedule_persist::maybe_write_state(&mut handle, &sched, &sessions, &pending);
+        self.pending_startup = pending;
+        self.persist = handle;
+    }
+
     /// Send any pending Enter keystrokes whose delay has elapsed.
-    fn drain_pending_delayed_enters(&mut self) {
-        crate::injected_enter::drain_delayed_enters(
+    fn drain_pending_delayed_enters(&mut self) {        crate::injected_enter::drain_delayed_enters(
             &mut self.pending_delayed_enters,
             &mut self.sessions.lock().unwrap(),
             &mut self.logger,
@@ -3751,6 +3901,8 @@ mod tests {
             scheduler_input_config: crate::pending_input::SchedulerInputConfig::from_env(),
             context_refresh_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             startup_messages: Vec::new(),
+            persist: None,
+            pending_startup: Vec::new(),
             web_status: None,
             web_url: None,
             web_handle: None,

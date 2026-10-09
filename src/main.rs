@@ -7,6 +7,7 @@ mod injected_enter;
 mod pending_input;
 mod reload;
 mod replay_tui;
+mod schedule_persist;
 mod web;
 
 use clap::{Parser, Subcommand};
@@ -78,6 +79,18 @@ struct Cli {
     /// injected again after every restart.
     #[arg(long)]
     inject_file: Option<PathBuf>,
+
+    /// Opt-in: persist the cron/reminder set to this file (atomically, on
+    /// every change) and restore it after a full restart. Without this flag
+    /// crons and reminders stay in memory only, exactly as before.
+    #[arg(long)]
+    state_file: Option<PathBuf>,
+
+    /// With --state-file: a reminder whose fire time passed while tttt was
+    /// down by more than this many seconds is NOT fired; it is reported in a
+    /// single "[missed while down]" inject instead. Default: 3600.
+    #[arg(long)]
+    late_reminder_max: Option<u64>,
 
     /// Arguments to pass to the root command (after --)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -270,6 +283,12 @@ fn run_tui(cli: Cli) {
     if cli.inject_file.is_some() {
         config.inject_file = cli.inject_file.clone();
     }
+    if let Some(ref sf) = cli.state_file {
+        config.state_file = Some(sf.clone());
+    }
+    if let Some(max) = cli.late_reminder_max {
+        config.late_reminder_max = max;
+    }
     // Generate the web access token (if one will be needed) into the config
     // BEFORE App::new clones it, so the token survives SIGUSR1 live reload
     // and open browser sessions keep working across reloads.
@@ -304,6 +323,20 @@ fn run_tui(cli: Cli) {
     // Fresh start only (reloads keep the session alive): once the root agent
     // is ready, inject the startup instruction file if one is configured.
     app.setup_startup_inject(&root_id);
+
+    // Persisted scheduler state (--state-file): take the flock, load the
+    // file, and queue late/overdue fires behind the startup grace period.
+    // Fresh start only — after a reload the SavedState wins and the state
+    // file is not read.
+    let setup = schedule_persist::setup_persistence(
+        config.state_file.as_deref(),
+        false,
+        &app.shared_scheduler(),
+        &app.shared_sessions(),
+        config.late_reminder_max,
+    );
+    app.set_persistence(setup);
+
     // Show queued startup info (web URL, warnings) at the top of the root
     // terminal — stderr is invisible under the alternate screen.
     app.flush_startup_messages();
@@ -433,6 +466,21 @@ fn run_restored(restore_file: &str) {
 
     // Restore cron jobs
     app.restore_cron_jobs(&state.cron_jobs);
+
+    // Restore reminders (previously ephemeral and lost)
+    app.restore_reminders(&state.reminders);
+
+    // Persisted scheduler state (--state-file): take the flock. After a
+    // reload the SavedState WINS and the state file is NOT read; it is
+    // rewritten from the restored set on the first event-loop pass.
+    let setup = schedule_persist::setup_persistence(
+        config.state_file.as_deref(),
+        true,
+        &app.shared_scheduler(),
+        &app.shared_sessions(),
+        config.late_reminder_max,
+    );
+    app.set_persistence(setup);
 
     // Restore notification watchers
     app.restore_watchers(&state.watchers);

@@ -64,6 +64,9 @@ pub struct PersistedState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LateReminder {
     pub reminder: Reminder,
+    /// Command of the target session when the entry was saved (for
+    /// session-identity checks after restart).
+    pub session_command: Option<String>,
     /// Seconds between the original due time and startup.
     pub lateness_secs: u64,
     /// Original due time (unix epoch seconds), for the "[late ..., was due ...]"
@@ -91,10 +94,10 @@ pub struct LoadOutcome {
     pub late: Vec<LateReminder>,
     /// Reminders beyond the lateness window; reported, never auto-fired.
     pub missed: Vec<MissedReminder>,
-    /// Crons whose next_fire passed while down; NOT added to the scheduler —
-    /// the caller fires each exactly once after the startup grace period and
-    /// then re-arms it on its normal interval.
-    pub overdue_crons: Vec<CronJob>,
+    /// Crons whose next_fire passed while down, exactly as persisted; NOT
+    /// added to the scheduler — the caller fires each once after the startup
+    /// grace period and then re-arms it on its normal interval.
+    pub overdue_crons: Vec<PersistedCron>,
     /// Crons skipped because their expression no longer parses.
     pub skipped_crons: Vec<String>,
 }
@@ -193,6 +196,7 @@ impl Scheduler {
                         session_id: saved.session_id.clone(),
                         fire_at: Some(Instant::now()),
                     },
+                    session_command: saved.session_command.clone(),
                     lateness_secs: lateness,
                     was_due_unix: saved.fire_at_unix,
                 });
@@ -233,15 +237,9 @@ impl Scheduler {
                 // Overdue: report exactly one fire regardless of how many
                 // intervals passed while down. The caller fires it once after
                 // the grace period, then re-arms it on its normal interval.
-                outcome.overdue_crons.push(CronJob {
-                    id: saved.id.clone(),
-                    expression: saved.expression.clone(),
-                    command: saved.command.clone(),
-                    session_id: saved.session_id.clone(),
-                    if_busy: saved.if_busy,
-                    interval: Some(interval),
-                    next_fire: None,
-                });
+                // Kept as persisted (next_fire in the past) so a crash before
+                // delivery re-classifies it the same way on the next start.
+                outcome.overdue_crons.push(saved.clone());
             }
         }
 
@@ -298,6 +296,27 @@ impl Scheduler {
             next_fire: Some(next_fire),
         };
         self.cron_jobs.insert(id.clone(), job);
+        self.mutation_count += 1;
+        Ok(id)
+    }
+
+    /// Re-arm an overdue cron after its single catch-up fire: parse its
+    /// interval, set next_fire to `now + interval`, and insert it with its
+    /// original id. The id counter is moved above the given id.
+    pub fn arm_cron(&mut self, job: CronJob, now: Instant) -> Result<String> {
+        let interval = parse_interval(job.expression.trim())?;
+        if interval.is_zero() {
+            return Err(crate::SchedulerError::InvalidExpression(job.expression.clone()));
+        }
+        if let Some(n) = trailing_number(&job.id) {
+            self.next_cron_id = self.next_cron_id.max(n + 1);
+        }
+        let id = job.id.clone();
+        let mut job = job;
+        job.interval = Some(interval);
+        job.next_fire = Some(now + interval);
+        self.cron_jobs.insert(id.clone(), job);
+        self.mutation_count += 1;
         Ok(id)
     }
 
@@ -530,26 +549,26 @@ mod tests {
         let outcome = sched.load_persisted(&state, 3600);
         assert!(outcome.future_crons.is_empty());
         assert_eq!(outcome.overdue_crons.len(), 1);
-        assert_eq!(outcome.overdue_crons[0].id, "cron-1");
-        assert_eq!(outcome.overdue_crons[0].interval, Some(Duration::from_secs(10)));
-        assert_eq!(outcome.overdue_crons[0].next_fire, None);
+        let saved = &outcome.overdue_crons[0];
+        assert_eq!(saved.id, "cron-1");
+        assert_eq!(saved.expression, "10s");
+        assert_eq!(saved.next_fire_unix, now_unix - 3600);
         // Not auto-scheduled: delivery is the caller's job.
         assert_eq!(sched.cron_count(), 0);
 
         // After the caller fires it once and re-arms it, it continues on its
         // normal interval without a catch-up storm.
         let e = Instant::now();
-        let job = &outcome.overdue_crons[0];
-        sched
-            .add_cron_with_id(
-                job.id.clone(),
-                job.expression.clone(),
-                job.command.clone(),
-                job.session_id.clone(),
-                job.if_busy,
-                e,
-            )
-            .unwrap();
+        let job = CronJob {
+            id: saved.id.clone(),
+            expression: saved.expression.clone(),
+            command: saved.command.clone(),
+            session_id: saved.session_id.clone(),
+            if_busy: saved.if_busy,
+            interval: None,
+            next_fire: None,
+        };
+        sched.arm_cron(job, e).unwrap();
         let events = sched.tick(e + Duration::from_secs(1));
         assert_eq!(events.len(), 1);
         // The overdue fire is a single event even though 360 intervals passed.
