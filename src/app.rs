@@ -707,6 +707,11 @@ pub struct App {
     /// Late/overdue fires and the missed summary queued at startup, waiting
     /// for the startup grace period.
     pending_startup: Vec<PendingStartupItem>,
+    /// `--inject-file` STARTUP handoff state (FIX1b). `Some` only when the
+    /// inject is configured AND its watcher was armed (the file exists): the
+    /// grace release of held items for the root session then waits for the
+    /// STARTUP text to be typed. `None` falls back to the plain grace rule.
+    startup_inject: Option<StartupInjectState>,
     /// Async status/errors posted by the web server thread; drained into
     /// the root terminal by the main loop.
     web_status: Option<crate::web::WebStatus>,
@@ -717,6 +722,28 @@ pub struct App {
     web_handle: Option<crate::web::WebHandle>,
     /// Active web-enable dialog state (Some while the modal is open).
     web_dialog: Option<WebDialog>,
+}
+
+/// State of the `--inject-file` STARTUP handoff (FIX1b): held startup items
+/// for the root session are released only after the STARTUP inject has
+/// actually been typed into that session, so the agent reads its handoff
+/// before any restored late/overdue fire reaches it.
+enum StartupInjectStatus {
+    /// Watcher armed; waiting for the agent's ready prompt.
+    Armed,
+    /// The STARTUP text was typed into the target session at this instant.
+    Delivered(Instant),
+    /// Delivery can never happen (the send failed or the injection queue
+    /// dropped the text): held items fall back to today's grace rule.
+    Failed,
+}
+
+struct StartupInjectState {
+    /// Session the STARTUP inject is typed into (the root session).
+    target: String,
+    /// The exact text typed, to recognise the delivery in the injection drain.
+    instruction: String,
+    status: StartupInjectStatus,
 }
 
 /// State for the modal shown when enabling the web server via the hotkey.
@@ -859,6 +886,7 @@ impl App {
             startup_messages: Vec::new(),
             persist: None,
             pending_startup: Vec::new(),
+            startup_inject: None,
             web_status: None,
             web_url: None,
             web_handle: None,
@@ -1404,14 +1432,25 @@ impl App {
         // "? for shortcuts" is replaced by the bypass-permissions warning when
         // claude runs with --dangerously-skip-permissions, so accept either.
         let mut notif = self.notifications.lock().unwrap();
-        if let Err(e) = notif.add_watcher_matching_whole_screen(
+        match notif.add_watcher_matching_whole_screen(
             root_session_id.to_string(),
             r"\? for shortcuts|bypass permissions on",
-            instruction,
+            instruction.clone(),
             root_session_id.to_string(),
             true, // one-shot
         ) {
-            eprintln!("Warning: failed to set up startup inject watcher: {}", e);
+            Ok(_) => {
+                // FIX1b: remember the handoff so the grace release of held
+                // items for this session waits for the inject to be typed.
+                self.startup_inject = Some(StartupInjectState {
+                    target: root_session_id.to_string(),
+                    instruction,
+                    status: StartupInjectStatus::Armed,
+                });
+            }
+            Err(e) => {
+                eprintln!("Warning: failed to set up startup inject watcher: {}", e);
+            }
         }
     }
 
@@ -1423,9 +1462,66 @@ impl App {
                 format!("[NOTIFICATION-DROPPED] injection queue full ({} entries): {}",
                     Self::MAX_PENDING_INJECTIONS, text).into_bytes(),
             ));
+            // A dropped STARTUP inject would never be typed; the held items
+            // must not wait for it forever.
+            self.record_startup_inject_failed(session_id, text);
             return;
         }
         self.pending_injection_queue.push_back((session_id.to_string(), text.to_string()));
+    }
+
+    /// Record that the STARTUP inject was actually typed into its target
+    /// session (called from the injection drain once `send_keys` succeeded).
+    /// Only the exact configured instruction into the configured session
+    /// counts as the delivery.
+    fn record_startup_inject_typed(&mut self, target: &str, text: &str) {
+        if let Some(state) = self.startup_inject.as_mut() {
+            if matches!(state.status, StartupInjectStatus::Armed)
+                && target == state.target
+                && text == state.instruction
+            {
+                state.status = StartupInjectStatus::Delivered(Instant::now());
+                let _ = self.logger.log_event(&LogEvent::new(
+                    target.to_string(), LogDirection::Meta,
+                    b"[STARTUP] handoff inject delivered; held startup items wait for the session to settle".to_vec(),
+                ));
+            }
+        }
+    }
+
+    /// Record that the STARTUP inject can never be typed (the send failed or
+    /// the injection queue dropped it): without this the held items for the
+    /// root session would wait forever. They fall back to today's rule.
+    fn record_startup_inject_failed(&mut self, target: &str, text: &str) {
+        if let Some(state) = self.startup_inject.as_mut() {
+            if matches!(state.status, StartupInjectStatus::Armed)
+                && target == state.target
+                && text == state.instruction
+            {
+                state.status = StartupInjectStatus::Failed;
+            }
+        }
+    }
+
+    /// The STARTUP-inject gate for the grace release, or `None` when today's
+    /// rule applies: inject-file not configured, the file was missing, the
+    /// watcher failed, or the delivery failed.
+    fn startup_inject_gate(&self) -> Option<schedule_persist::StartupInjectGate> {
+        let state = self.startup_inject.as_ref()?;
+        let delivered_at = match state.status {
+            StartupInjectStatus::Delivered(at) => Some(at),
+            StartupInjectStatus::Armed => None,
+            StartupInjectStatus::Failed => return None,
+        };
+        let fallback_session = {
+            let mgr = self.sessions.lock().unwrap();
+            mgr.list().first().map(|m| m.id.clone())
+        };
+        Some(schedule_persist::StartupInjectGate {
+            root_session: state.target.clone(),
+            fallback_session,
+            delivered_at,
+        })
     }
 
     /// Remove a session ID from the session order list.
@@ -2020,11 +2116,16 @@ impl App {
                                 format!("[NOTIFICATION] {}", text).into_bytes(),
                             ));
                             self.pending_delayed_enters.push(pending);
+                            // The STARTUP handoff inject being typed is what
+                            // releases the held startup items for the root
+                            // session (FIX1b).
+                            self.record_startup_inject_typed(&target_id, &text);
                         } else {
                             let _ = self.logger.log_event(&LogEvent::new(
                                 target_id.clone(), LogDirection::Meta,
                                 format!("[NOTIFICATION-DROPPED] target session gone or send failed: {}", text).into_bytes(),
                             ));
+                            self.record_startup_inject_failed(&target_id, &text);
                         }
                         self.last_injection_time = Some(Instant::now());
                     }
@@ -3262,6 +3363,12 @@ impl App {
     /// delete cancels the held fire); each loop pass the still-held entries
     /// are checked for release and delivered through the normal scheduler
     /// paths. The missed summary stays an app-side one-shot inject.
+    ///
+    /// FIX1b: when `--inject-file` is configured and its watcher armed, held
+    /// items for the root session are additionally gated on the STARTUP
+    /// inject being typed there first; the cap then counts from that
+    /// delivery. Missing file, failed delivery, other sessions and no-flag
+    /// setups keep the plain rule above.
     fn drain_pending_startup(&mut self) {
         let now = Instant::now();
         let started = self.server_start_time;
@@ -3274,10 +3381,12 @@ impl App {
             return;
         }
         let sessions = Arc::clone(&self.sessions);
+        let gate = self.startup_inject_gate();
         let (waiting, ready) = schedule_persist::split_ready(
             candidates,
             now,
             started,
+            gate.as_ref(),
             |sid| {
                 let mgr = sessions.lock().unwrap();
                 let id = sid
@@ -3970,6 +4079,7 @@ mod tests {
             startup_messages: Vec::new(),
             persist: None,
             pending_startup: Vec::new(),
+            startup_inject: None,
             web_status: None,
             web_url: None,
             web_handle: None,
@@ -4110,8 +4220,9 @@ mod tests {
     // --- FIX1: pending startup items survive a live reload, no double fire ---
 
     /// Write a state file with one overdue cron and one late reminder, and
-    /// load it into `app` via the real fresh-start path.
-    fn setup_held_startup_items(app: &mut App, path: &std::path::Path) {
+    /// load it into `app` via the real fresh-start path. `target` is the
+    /// saved session id of both entries (`None` = first-session fallback).
+    fn setup_held_startup_items(app: &mut App, path: &std::path::Path, target: Option<&str>) {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -4123,7 +4234,7 @@ mod tests {
             reminders: vec![tttt_scheduler::PersistedReminder {
                 id: "reminder-1".into(),
                 message: "launch the GPU job".into(),
-                session_id: None,
+                session_id: target.map(str::to_string),
                 session_command: None,
                 fire_at_unix: now_unix - 1800, // late, within max
                 startup_hold: None,
@@ -4132,7 +4243,7 @@ mod tests {
                 id: "cron-1".into(),
                 expression: "10s".into(),
                 command: "ping".into(),
-                session_id: None,
+                session_id: target.map(str::to_string),
                 session_command: None,
                 if_busy: tttt_scheduler::BusyPolicy::Drop,
                 next_fire_unix: now_unix - 3600, // overdue
@@ -4154,7 +4265,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let mut app1 = viewer_test_app();
-        setup_held_startup_items(&mut app1, &path);
+        setup_held_startup_items(&mut app1, &path, None);
 
         // During the grace window both items are visible in the scheduler
         // (cron_list / reminder_list show them with their original ids).
@@ -4220,7 +4331,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let mut app = viewer_test_app();
-        setup_held_startup_items(&mut app, &path);
+        setup_held_startup_items(&mut app, &path, None);
 
         // Delete both during the grace window (what cron_delete and
         // reminder_cancel do through the shared scheduler).
@@ -4267,6 +4378,202 @@ mod tests {
         app2.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
         app2.drain_pending_startup();
         assert!(app2.pending_startup.is_empty());
+    }
+
+    // --- FIX1b: the startup hold is tied to the STARTUP inject ---
+
+    /// Add a live session with the given id/command (the target the STARTUP
+    /// inject is typed into). The slave end of the openpty pair is leaked so
+    /// the master in the session never sees EOF.
+    fn add_live_session(app: &mut App, id: &str, command: &str) {
+        use std::os::fd::IntoRawFd;
+        let pty = nix::pty::openpty(None, None).unwrap();
+        std::mem::forget(pty.slave);
+        let backend = tttt_pty::RestoredPty::from_raw_fd(pty.master.into_raw_fd(), None).unwrap();
+        let session = PtySession::new(
+            id.into(),
+            AnyPty::Restored(backend),
+            command.into(),
+            80,
+            24,
+        );
+        app.sessions.lock().unwrap().add_session(session).unwrap();
+        app.session_order.push(id.to_string());
+    }
+
+    /// Arm the STARTUP-inject gate the way a fresh start does with an
+    /// existing inject file (a real file, so the watcher arms).
+    fn arm_startup_inject(app: &mut App, dir: &tempfile::TempDir) {
+        let handoff = dir.path().join("handoff.md");
+        std::fs::write(&handoff, "read your handoff").unwrap();
+        app.config.inject_file = Some(handoff);
+        app.setup_startup_inject("pty-1");
+        assert!(app.startup_inject.is_some(), "watcher armed for an existing file");
+    }
+
+    #[test]
+    fn held_startup_items_wait_for_the_startup_inject_even_past_90s() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        // The root session exists and runs the same command the entries were
+        // saved with, so the loaded entries keep target pty-1.
+        add_live_session(&mut app, "pty-1", "claude");
+        // Held items aimed at the root session (the STARTUP inject target).
+        setup_held_startup_items(&mut app, &path, Some("pty-1"));
+        arm_startup_inject(&mut app, &dir);
+
+        // The prompt has not matched yet: even 90 s after PROCESS start the
+        // held cron and late reminder must still be held — the cap counts
+        // from the STARTUP delivery, which has not happened.
+        app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app.drain_pending_startup();
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            assert_eq!(s.cron_count(), 1);
+            assert!(s.list_cron()[0].startup_hold, "cron still held before STARTUP");
+            assert_eq!(s.reminder_count(), 1, "reminder still held before STARTUP");
+            assert!(s.tick(Instant::now() + std::time::Duration::from_secs(120)).is_empty());
+        }
+        assert!(app.pending_injection_queue.is_empty(), "nothing delivered");
+        assert!(app.pending_startup.is_empty());
+    }
+
+    #[test]
+    fn held_startup_items_release_after_startup_inject_typed_and_cap_from_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        add_live_session(&mut app, "pty-1", "claude");
+        setup_held_startup_items(&mut app, &path, Some("pty-1"));
+        arm_startup_inject(&mut app, &dir);
+
+        // Still armed: 91 s after process start nothing may be released.
+        app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app.drain_pending_startup();
+        {
+            let s = app.scheduler.lock().unwrap();
+            assert!(s.list_cron()[0].startup_hold, "held until the inject is typed");
+            assert_eq!(s.reminder_count(), 1);
+        }
+
+        // The watcher fired and the STARTUP text was actually typed 91 s ago
+        // (what the injection drain records): the grace cap now counts from
+        // the delivery, so the items are released through the normal paths.
+        let state = app.startup_inject.as_mut().unwrap();
+        state.status = StartupInjectStatus::Delivered(
+            Instant::now() - std::time::Duration::from_secs(91),
+        );
+        app.drain_pending_startup();
+        let next_fire = {
+            let mut s = app.scheduler.lock().unwrap();
+            assert_eq!(s.reminder_count(), 0, "late reminder fired once");
+            assert_eq!(s.cron_count(), 1);
+            assert!(!s.list_cron()[0].startup_hold, "hold cleared after release");
+            let nf = s.list_cron()[0].next_fire;
+            assert!(nf.is_some(), "cron re-armed on its interval");
+            nf
+        };
+        // Released once: a second drain changes nothing.
+        app.drain_pending_startup();
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            assert_eq!(s.list_cron()[0].next_fire, next_fire, "no double fire");
+            let now = Instant::now();
+            let events = s.tick(now + std::time::Duration::from_secs(10));
+            assert_eq!(events.len(), 1, "one fire per interval after the release");
+            assert!(s.tick(now + std::time::Duration::from_secs(15)).is_empty());
+            assert_eq!(s.tick(now + std::time::Duration::from_secs(25)).len(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_inject_file_falls_back_to_todays_grace_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        setup_held_startup_items(&mut app, &path, Some("pty-1"));
+        // Configured but missing: the existing warning path runs, no watcher
+        // is armed, and today's rule (90 s cap from process start) applies.
+        app.config.inject_file = Some(dir.path().join("nope/handoff.md"));
+        app.setup_startup_inject("pty-1");
+        assert!(app.startup_inject.is_none(), "no gate for a missing file");
+        app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app.drain_pending_startup();
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            assert_eq!(s.reminder_count(), 0, "released by the process-start cap");
+            assert_eq!(s.cron_count(), 1);
+            assert!(!s.list_cron()[0].startup_hold);
+        }
+    }
+
+    #[test]
+    fn no_inject_file_means_todays_grace_rule_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        setup_held_startup_items(&mut app, &path, None);
+        assert!(app.config.inject_file.is_none());
+        app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app.drain_pending_startup();
+        let mut s = app.scheduler.lock().unwrap();
+        assert_eq!(s.reminder_count(), 0);
+        assert_eq!(s.cron_count(), 1);
+        assert!(!s.list_cron()[0].startup_hold);
+    }
+
+    #[test]
+    fn startup_inject_delivery_needs_the_exact_text_and_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = viewer_test_app();
+        arm_startup_inject(&mut app, &dir);
+        let instruction = app.startup_inject.as_ref().unwrap().instruction.clone();
+
+        // Wrong target: not a delivery.
+        app.record_startup_inject_typed("pty-2", &instruction);
+        assert!(matches!(
+            app.startup_inject.as_ref().unwrap().status,
+            StartupInjectStatus::Armed
+        ));
+        // Wrong text (e.g. the auto-continue nudge): not a delivery.
+        app.record_startup_inject_typed("pty-1", "Continue from where you left off.");
+        assert!(matches!(
+            app.startup_inject.as_ref().unwrap().status,
+            StartupInjectStatus::Armed
+        ));
+        // The exact instruction into the target session: delivered.
+        app.record_startup_inject_typed("pty-1", &instruction);
+        assert!(matches!(
+            app.startup_inject.as_ref().unwrap().status,
+            StartupInjectStatus::Delivered(_)
+        ));
+
+        // A failed send AFTER the delivery changes nothing.
+        app.record_startup_inject_failed("pty-1", &instruction);
+        assert!(matches!(
+            app.startup_inject.as_ref().unwrap().status,
+            StartupInjectStatus::Delivered(_)
+        ));
+    }
+
+    #[test]
+    fn failed_startup_inject_delivery_falls_back_to_todays_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        add_live_session(&mut app, "pty-1", "claude");
+        setup_held_startup_items(&mut app, &path, Some("pty-1"));
+        arm_startup_inject(&mut app, &dir);
+        // The inject can never be typed (send failed / queue dropped it):
+        // the gate disarms and today's rule releases on the process cap.
+        let instruction = app.startup_inject.as_ref().unwrap().instruction.clone();
+        app.record_startup_inject_failed("pty-1", &instruction);
+        app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app.drain_pending_startup();
+        let mut s = app.scheduler.lock().unwrap();
+        assert_eq!(s.reminder_count(), 0, "fallback releases like today");
+        assert!(!s.list_cron()[0].startup_hold);
     }
 
     #[test]
