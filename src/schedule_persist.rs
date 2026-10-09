@@ -19,10 +19,12 @@
 //!   overdue cron fires exactly once and then continues on its normal
 //!   interval. Reminders older than `--late-reminder-max` are NOT fired;
 //!   they are reported in one "[missed while down]" inject.
-//! - When `--inject-file` is configured (FIX1b), held items for the root
-//!   session are released only after the STARTUP inject has actually been
-//!   typed into that session, then after the same 10 s output-idle — the
-//!   90 s cap counts from the STARTUP delivery. Missing file, failed
+//! - When `--inject-file` is configured (FIX1b/FIX1c), held items for the
+//!   root session are released only after the STARTUP inject has actually
+//!   been typed into that session AND the agent has called the
+//!   `tttt_startup_done` MCP tool (typing is not processing: the agent may
+//!   still be reading its handoff). If the tool is never called, a fallback
+//!   releases the items 1800 s after the typing. Missing file, failed
 //!   delivery, items for other sessions and no-flag setups keep the plain
 //!   rule above.
 //! - After an execv live reload the SavedState WINS and the file is not read;
@@ -43,6 +45,14 @@ use tttt_scheduler::{late_prefix, PersistedCron, PersistedReminder, PersistedSta
 pub(crate) const GRACE_IDLE_SECS: u64 = 10;
 /// ...but never held longer than this after start.
 pub(crate) const GRACE_MAX_SECS: u64 = 90;
+/// FIX1c: when the STARTUP gate is armed, a held item for the root session
+/// is released when the agent calls `tttt_startup_done` — the explicit
+/// startup-done signal, because typing the STARTUP line is not processing
+/// (the agent may still be reading its handoff when a held cron arrives).
+/// If the agent never calls the tool, this is the fallback: the item is
+/// released this many seconds after the STARTUP line was typed (30 min),
+/// so a crashed or wedged agent cannot hold scheduled work forever.
+pub(crate) const GRACE_DONE_FALLBACK_SECS: u64 = 1800;
 
 /// Which persistence work a startup should do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,30 +291,30 @@ impl PendingStartupItem {
         matches!(output_idle, Some(idle) if idle >= GRACE_IDLE_SECS as f64)
     }
 
-    /// FIX1b grace for a root item after the STARTUP inject was typed there:
-    /// ready when the session has THEN been output-idle for
-    /// `GRACE_IDLE_SECS`, with the `GRACE_MAX_SECS` cap counting from the
-    /// delivery, not from process start. Idle credit is counted from the
-    /// delivery too — quiet earned before the typing does not count, because
-    /// the agent only starts reading its handoff once the text is typed.
+    /// FIX1c grace for a root item while the STARTUP gate is live: the item
+    /// is released as soon as the agent has called `tttt_startup_done` (the
+    /// explicit startup-done signal — immediately at the next scheduler
+    /// pass, once). If the signal never comes, the fallback releases the
+    /// item `GRACE_DONE_FALLBACK_SECS` after the STARTUP line was typed.
+    /// The FIX1b 10 s output-idle rule is gone for this gated case: typing
+    /// the handoff is not processing, the signal replaces it.
     fn is_ready_after_startup_inject(
         &self,
         now: Instant,
         delivered_at: Instant,
-        output_idle: Option<f64>,
+        done_at: Option<Instant>,
     ) -> bool {
-        let since = now.saturating_duration_since(delivered_at);
-        if since >= Duration::from_secs(GRACE_MAX_SECS) {
-            return true;
+        if let Some(done_at) = done_at {
+            return now >= done_at;
         }
-        let since_secs = since.as_secs_f64();
-        matches!(output_idle, Some(idle) if idle.min(since_secs) >= GRACE_IDLE_SECS as f64)
+        now.saturating_duration_since(delivered_at) >= Duration::from_secs(GRACE_DONE_FALLBACK_SECS)
     }
 }
 
-/// FIX1b: the `--inject-file` STARTUP handoff, used to gate the release of
-/// held startup items for the root session: a restored fire must not reach
-/// the agent before the STARTUP inject (its handoff) has been typed.
+/// FIX1b/FIX1c: the `--inject-file` STARTUP handoff, used to gate the release
+/// of held startup items for the root session: a restored fire must not
+/// reach the agent before the STARTUP inject (its handoff) has been typed,
+/// and (FIX1c) not before the agent has signalled `tttt_startup_done`.
 /// Items aimed at other sessions, and every fallback case (no inject-file,
 /// missing file, failed delivery) keep today's rule.
 pub(crate) struct StartupInjectGate {
@@ -316,16 +326,19 @@ pub(crate) struct StartupInjectGate {
     /// When the STARTUP text was actually typed into `root_session`; `None`
     /// while the watcher is armed but the prompt has not matched yet.
     pub delivered_at: Option<Instant>,
+    /// FIX1c: when the agent called `tttt_startup_done`; `None` until then.
+    pub done_at: Option<Instant>,
 }
 
 /// Partition pending startup items into (still-waiting, ready-to-deliver).
 ///
 /// With `gate` (FIX1b: `--inject-file` configured and its watcher armed),
 /// items whose effective target is the root session are released only after
-/// the STARTUP inject has actually been typed there (`delivered_at`), and
-/// then obey the grace rule counting from that delivery. While the inject is
-/// still pending they wait with no cap. All other items (other target
-/// sessions, or no gate at all) follow today's rule.
+/// the STARTUP inject has actually been typed there (`delivered_at`) AND,
+/// since FIX1c, the agent has called `tttt_startup_done` (`done_at`) — or,
+/// if the signal never comes, `GRACE_DONE_FALLBACK_SECS` after the typing.
+/// While the inject is still pending they wait with no cap. All other items
+/// (other target sessions, or no gate at all) follow today's rule.
 pub(crate) fn split_ready(
     items: Vec<PendingStartupItem>,
     now: Instant,
@@ -344,14 +357,14 @@ pub(crate) fn split_ready(
             };
             if for_root {
                 match g.delivered_at {
-                    // STARTUP not typed yet: hold, with no cap (the cap
+                    // STARTUP not typed yet: hold, with no cap (the fallback
                     // counts from the delivery, which has not happened).
                     None => {
                         waiting.push(item);
                         continue;
                     }
                     Some(delivered_at) => {
-                        if item.is_ready_after_startup_inject(now, delivered_at, idle) {
+                        if item.is_ready_after_startup_inject(now, delivered_at, g.done_at) {
                             ready.push(item);
                         } else {
                             waiting.push(item);
@@ -1507,11 +1520,17 @@ mod tests {
 
     // --- FIX1b: the startup hold is tied to the STARTUP inject ---
 
-    fn gate(root: &str, fallback: Option<&str>, delivered_at: Option<Instant>) -> StartupInjectGate {
+    fn gate(
+        root: &str,
+        fallback: Option<&str>,
+        delivered_at: Option<Instant>,
+        done_at: Option<Instant>,
+    ) -> StartupInjectGate {
         StartupInjectGate {
             root_session: root.to_string(),
             fallback_session: fallback.map(str::to_string),
             delivered_at,
+            done_at,
         }
     }
 
@@ -1535,7 +1554,7 @@ mod tests {
         // Armed, not typed yet: a held cron for the root session is NOT
         // released even after 90 s (and 180 s) from process start — the cap
         // counts from the STARTUP delivery, which has not happened.
-        let g = gate("pty-1", Some("pty-1"), None);
+        let g = gate("pty-1", Some("pty-1"), None, None);
         let (waiting, ready) = split_ready(
             vec![overdue_cron_item(Some("pty-1")), overdue_cron_item(None)],
             started + Duration::from_secs(90),
@@ -1557,7 +1576,11 @@ mod tests {
     }
 
     #[test]
-    fn startup_inject_release_after_delivery_needs_idle_from_the_delivery() {
+    fn typed_plus_10s_idle_and_89s_hold_the_gated_item() {
+        // FIX1c: typing is not processing. Once the STARTUP line has been
+        // typed, output-idle alone NEVER releases a held root item — the
+        // explicit tttt_startup_done signal (or the fallback cap) does. The
+        // FIX1b 10 s-idle rule and the 90 s cap are gone for this case.
         let started = Instant::now();
         let item = PendingStartupItem::LateReminder {
             entry: PersistedReminder {
@@ -1572,20 +1595,9 @@ mod tests {
         };
         // Typed 5 s after process start.
         let delivered = started + Duration::from_secs(5);
-        let g = gate("pty-1", Some("pty-1"), Some(delivered));
+        let g = gate("pty-1", Some("pty-1"), Some(delivered), None);
 
-        // Straight after typing: idle credit earned BEFORE the delivery does
-        // not count — the session must first be quiet for 10 s after it.
-        let (waiting, ready) = split_ready(
-            vec![item.clone()],
-            delivered + Duration::from_secs(3),
-            started,
-            Some(&g),
-            |_| Some(30.0),
-        );
-        assert!(ready.is_empty() && waiting.len() == 1);
-
-        // Typed + 10 s output-idle: released.
+        // Typed + 10 s output-idle: NOT released.
         let (waiting, ready) = split_ready(
             vec![item.clone()],
             delivered + Duration::from_secs(10),
@@ -1593,37 +1605,78 @@ mod tests {
             Some(&g),
             |_| Some(10.0),
         );
-        assert!(waiting.is_empty() && ready.len() == 1);
+        assert!(ready.is_empty() && waiting.len() == 1, "idle alone must not release (FIX1c)");
 
-        // The agent answered the handoff and only went quiet 4 s ago: waiting.
+        // The agent answered the handoff and went quiet again: still held.
         let (waiting, ready) = split_ready(
             vec![item.clone()],
             delivered + Duration::from_secs(30),
             started,
             Some(&g),
-            |_| Some(4.0),
+            |_| Some(10.0),
         );
         assert!(ready.is_empty() && waiting.len() == 1);
 
-        // Quiet again for 10 s after answering: released.
+        // Typed + 10 s idle + 89 s after typing: still held.
         let (waiting, ready) = split_ready(
             vec![item],
-            delivered + Duration::from_secs(30),
+            delivered + Duration::from_secs(89),
             started,
             Some(&g),
-            |_| Some(10.0),
+            |_| Some(89.0),
+        );
+        assert!(ready.is_empty() && waiting.len() == 1);
+    }
+
+    #[test]
+    fn never_called_fallback_releases_1800s_after_typing_not_before() {
+        // FIX1c fallback: when the agent never calls tttt_startup_done, the
+        // held root items are released 1800 s after the STARTUP line was
+        // typed — not at the old 90 s cap, and not on output-idle either.
+        let started = Instant::now();
+        let delivered = started + Duration::from_secs(5);
+        let g = gate("pty-1", Some("pty-1"), Some(delivered), None);
+        let item = overdue_cron_item(Some("pty-1"));
+
+        // 89 s after typing (the old GRACE_MAX cap from the delivery): held.
+        let (waiting, ready) = split_ready(
+            vec![item.clone()],
+            delivered + Duration::from_secs(89),
+            started,
+            Some(&g),
+            |_| None,
+        );
+        assert!(ready.is_empty() && waiting.len() == 1, "the 90 s cap is gone for the gated case");
+
+        // 1799 s after typing: still held.
+        let (waiting, ready) = split_ready(
+            vec![item.clone()],
+            delivered + Duration::from_secs(1799),
+            started,
+            Some(&g),
+            |_| None,
+        );
+        assert!(ready.is_empty() && waiting.len() == 1);
+
+        // 1800 s after typing: released even though the signal never came.
+        let (waiting, ready) = split_ready(
+            vec![item],
+            delivered + Duration::from_secs(1800),
+            started,
+            Some(&g),
+            |_| None,
         );
         assert!(waiting.is_empty() && ready.len() == 1);
     }
 
     #[test]
-    fn startup_inject_cap_counts_from_delivery_not_process_start() {
+    fn startup_inject_fallback_cap_counts_from_delivery_not_process_start() {
         let started = Instant::now();
         let item = overdue_cron_item(Some("pty-1"));
         // Typed 80 s after start: 15 s later the old process-start cap (90 s)
-        // would have released long ago, but the cap now has 75 s to go.
+        // would have released long ago — the fallback counts from the typing.
         let delivered = started + Duration::from_secs(80);
-        let g = gate("pty-1", Some("pty-1"), Some(delivered));
+        let g = gate("pty-1", Some("pty-1"), Some(delivered), None);
         let (waiting, ready) = split_ready(
             vec![item.clone()],
             started + Duration::from_secs(95),
@@ -1633,7 +1686,8 @@ mod tests {
         );
         assert!(ready.is_empty() && waiting.len() == 1, "90 s after START, not after delivery");
 
-        // GRACE_MAX_SECS after the DELIVERY: released even if never idle.
+        // The old GRACE_MAX_SECS cap from the delivery is gone too: only the
+        // 1800 s fallback (or the explicit signal) releases earlier.
         let (waiting, ready) = split_ready(
             vec![item],
             delivered + Duration::from_secs(GRACE_MAX_SECS),
@@ -1641,7 +1695,7 @@ mod tests {
             Some(&g),
             |_| None,
         );
-        assert!(waiting.is_empty() && ready.len() == 1);
+        assert!(ready.is_empty() && waiting.len() == 1, "the 90 s cap is gone for the gated case");
     }
 
     #[test]
@@ -1660,7 +1714,7 @@ mod tests {
         };
         // Armed, not typed: an item for ANOTHER session follows today's rule
         // and is released by the 90 s process-start cap.
-        let g = gate("pty-1", Some("pty-1"), None);
+        let g = gate("pty-1", Some("pty-1"), None, None);
         let (waiting, ready) = split_ready(
             vec![item],
             started + Duration::from_secs(90),
@@ -1669,5 +1723,43 @@ mod tests {
             |_| None,
         );
         assert!(waiting.is_empty() && ready.len() == 1);
+    }
+
+    #[test]
+    fn startup_done_signal_releases_the_gated_item_immediately() {
+        // FIX1c: once the agent has called tttt_startup_done (after the
+        // STARTUP line was typed), the held root items are released at the
+        // next scheduler pass — no output-idle wait, no fallback delay.
+        let started = Instant::now();
+        let delivered = started + Duration::from_secs(5);
+        let done = delivered + Duration::from_secs(3);
+        let g = gate("pty-1", Some("pty-1"), Some(delivered), Some(done));
+        let items = vec![
+            overdue_cron_item(Some("pty-1")),
+            overdue_cron_item(None), // first-session fallback root item
+            PendingStartupItem::LateReminder {
+                entry: PersistedReminder {
+                    id: "reminder-1".into(),
+                    message: "m".into(),
+                    session_id: Some("pty-1".into()),
+                    session_command: None,
+                    fire_at_unix: now_unix() - 30,
+                    startup_hold: None,
+                },
+                lateness_secs: 30,
+            },
+        ];
+        // Released exactly at the call instant, even though the session is
+        // still producing output (idle 0) — the signal replaces the idle rule.
+        let (waiting, ready) = split_ready(items, done, started, Some(&g), |_| Some(0.0));
+        assert!(waiting.is_empty(), "the signal releases immediately");
+        assert_eq!(ready.len(), 3);
+    }
+
+    #[test]
+    fn grace_done_fallback_const_is_1800_seconds() {
+        // The documented fallback: 30 minutes after the STARTUP line was
+        // typed, with or without the signal.
+        assert_eq!(GRACE_DONE_FALLBACK_SECS, 1800);
     }
 }

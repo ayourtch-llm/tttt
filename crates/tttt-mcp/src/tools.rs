@@ -282,6 +282,18 @@ pub fn scheduler_tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Returns tool definitions for app-level startup lifecycle tools.
+pub fn startup_tool_definitions() -> Vec<Value> {
+    vec![json!({
+        "name": "tttt_startup_done",
+        "description": "Call once when you have finished the STARTUP instructions; releases scheduled items held since tttt started",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    })]
+}
+
 /// Returns tool definitions for notification and self-management tools.
 pub fn notification_tool_definitions() -> Vec<Value> {
     vec![

@@ -68,16 +68,24 @@ All of this happened in a single 3-hour session where 16 features were implement
   ids (held: they do not fire and can be cancelled/deleted) and fire after the agent has been
   output-idle for 10 s (at most 90 s after start); late reminders are prefixed with the
   lateness and original due time, e.g. `[late 13h02m, was due 2026-10-09 19:57] `. When
-  `--inject-file` is configured, held items for the root session wait until the STARTUP handoff
-  has actually been typed into it, and the 90 s cap then counts from that delivery (a missing
-  inject file or a failed delivery falls back to the plain rule; items for other sessions are
-  never gated). Reminders later than
+  `--inject-file` is configured, the STARTUP handoff line typed into the root session reads
+  `STARTUP: Please read <file> and follow the instructions in it. When you have finished them, call
+  the tttt_startup_done tool.` — and held items for the root session wait until that line has been
+  typed AND the agent has called **`tttt_startup_done`** (typing is not processing: the agent may
+  still be reading its handoff when a held item arrives). If the tool is never called, a fallback
+  releases the held items 30 minutes (1800 s) after the STARTUP line was typed, so a crashed or
+  wedged agent cannot hold scheduled work forever. A missing inject file or a failed STARTUP
+  delivery falls back to the plain rule (10 s idle, 90 s cap from start); items for other sessions
+  are never gated. Reminders later than
   `--late-reminder-max SECS` (default 3600) are not fired: they are reported in a single
   `[missed while down] ...` inject. Overdue crons fire exactly once (no catch-up storm) and then
   continue on their normal interval. An advisory lock on `PATH.lock` makes a second tttt pointed at the
   same file run without persistence instead of clobbering it; a corrupt file is renamed to
   `PATH.bad-<epoch>` and the next start is empty. Live reloads (`SIGUSR1`/`SIGUSR2`) always keep
   reminders now — with the flag set, the reload state wins and the state file is rewritten from it.
+- **`tttt_startup_done`** — Call once when you have finished the STARTUP instructions; releases
+  scheduled items held since tttt started (idempotent; a plain "nothing held" answer when no
+  STARTUP inject is configured — never an error).
 
 ### Live Reload
 - **`SIGUSR1`** — Lightweight reload via `execv()`: replaces the binary while preserving all PTY sessions (child processes never notice — same PID, inherited FDs). Cron jobs and reminders are restored too (reminders since the persistence lane, 2026-10-09)
