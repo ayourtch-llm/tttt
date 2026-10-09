@@ -3,9 +3,10 @@ mod persist;
 
 pub use error::{SchedulerError, Result};
 pub use persist::{
-    LateReminder, LoadOutcome, MissedReminder, PersistedCron, PersistedReminder, PersistedState,
-    STATE_VERSION,
+    format_due_unix, format_lateness, late_prefix, LateReminder, LoadOutcome, MissedReminder,
+    PersistedCron, PersistedReminder, PersistedState, STATE_VERSION,
 };
+use persist::trailing_number;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -43,6 +44,24 @@ pub struct Reminder {
     pub session_id: Option<String>,
     #[serde(skip)]
     pub fire_at: Option<Instant>,
+    /// Startup-grace hold: the reminder came due while tttt was down and is
+    /// kept visible (list + cancel work) but is NOT fired by `tick()` until
+    /// the app releases it once the target session has settled. `None` for
+    /// ordinary reminders.
+    #[serde(skip)]
+    pub startup_hold: Option<StartupHold>,
+}
+
+/// Startup-grace hold metadata for an entry that came due while tttt was
+/// down. The entry stays in the scheduler (visible, cancellable) but does
+/// not fire until the app releases it after the startup grace period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupHold {
+    /// Unix epoch seconds when the entry was originally due.
+    pub was_due_unix: u64,
+    /// Seconds between the original due time and the startup that loaded it
+    /// (fixed at load so the "[late ..., was due ...]" prefix stays stable).
+    pub lateness_secs: u64,
 }
 
 /// A recurring cron job.
@@ -58,6 +77,11 @@ pub struct CronJob {
     pub interval: Option<Duration>,
     #[serde(skip)]
     pub next_fire: Option<Instant>,
+    /// Startup-grace hold for an overdue cron restored while tttt was down:
+    /// visible in cron_list and deletable, but `tick()` does not fire it
+    /// until the app releases it (fire once, then re-arm on the interval).
+    #[serde(skip)]
+    pub startup_hold: bool,
 }
 
 /// Events emitted by the scheduler.
@@ -142,6 +166,7 @@ impl Scheduler {
             message,
             session_id,
             fire_at: Some(fire_at),
+            startup_hold: None,
         };
 
         self.reminders.entry(key).or_default().push(reminder);
@@ -170,6 +195,7 @@ impl Scheduler {
             if_busy,
             interval: Some(interval),
             next_fire: Some(now + interval),
+            startup_hold: false,
         };
 
         self.cron_jobs.insert(id.clone(), job);
@@ -184,6 +210,59 @@ impl Scheduler {
             .ok_or_else(|| SchedulerError::NotFound(id.to_string()))?;
         self.mutation_count += 1;
         Ok(())
+    }
+
+    /// Overwrite a cron job's target session (used by startup persistence
+    /// when a restored cron's session changed identity during downtime: it
+    /// then behaves like session `None`, the first-session fallback).
+    /// Returns false when the id is unknown.
+    pub fn set_cron_session(&mut self, id: &str, session_id: Option<String>) -> bool {
+        match self.cron_jobs.get_mut(id) {
+            Some(job) => {
+                job.session_id = session_id;
+                self.mutation_count += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Re-create a cron job with its ORIGINAL id (used when restoring after a
+    /// restart or an execv reload, so list/delete/cancel keep working). A
+    /// held job keeps its startup hold and gets `next_fire = now` — it cannot
+    /// fire until the app releases it; a normal job gets
+    /// `next_fire = now + interval`, matching `add_cron`. The id counter is
+    /// moved above the restored id so new ids never collide.
+    pub fn restore_cron(
+        &mut self,
+        id: String,
+        expression: String,
+        command: String,
+        session_id: Option<String>,
+        if_busy: BusyPolicy,
+        held: bool,
+        now: Instant,
+    ) -> Result<String> {
+        let interval = parse_interval(&expression)?;
+        if interval.is_zero() {
+            return Err(SchedulerError::InvalidExpression(expression.clone()));
+        }
+        if let Some(n) = trailing_number(&id) {
+            self.next_cron_id = self.next_cron_id.max(n + 1);
+        }
+        let job = CronJob {
+            id: id.clone(),
+            expression,
+            command,
+            session_id,
+            if_busy,
+            interval: Some(interval),
+            next_fire: Some(if held { now } else { now + interval }),
+            startup_hold: held,
+        };
+        self.cron_jobs.insert(id.clone(), job);
+        self.mutation_count += 1;
+        Ok(id)
     }
 
     /// List all cron jobs.
@@ -231,9 +310,13 @@ impl Scheduler {
     }
 
     /// Tick the scheduler, returning all events that should fire at or before `now`.
+    ///
+    /// Entries with a startup hold (late reminders / overdue crons restored
+    /// while tttt was down) stay put: they are visible and cancellable but
+    /// only the app releases them, once the startup grace period passes.
     pub fn tick(&mut self, now: Instant) -> Vec<SchedulerEvent> {
         let mut events = Vec::new();
-        // Fire due reminders
+        // Fire due reminders (held ones stay in their bucket)
         let now_key = now.duration_since(self.epoch).as_millis() as u64;
         let due_keys: Vec<u64> = self
             .reminders
@@ -243,20 +326,24 @@ impl Scheduler {
 
         for key in due_keys {
             if let Some(reminders) = self.reminders.remove(&key) {
-                for reminder in reminders {
+                let (held, due): (Vec<_>, Vec<_>) = reminders
+                    .into_iter()
+                    .partition(|r| r.startup_hold.is_some());
+                for reminder in due {
                     events.push(SchedulerEvent::ReminderFired(reminder));
+                }
+                if !held.is_empty() {
+                    self.reminders.insert(key, held);
                 }
             }
         }
 
-        // Fire due cron jobs
+        // Fire due cron jobs (held ones are skipped)
         let cron_ids: Vec<String> = self.cron_jobs.keys().cloned().collect();
         for id in cron_ids {
-            let should_fire = self
-                .cron_jobs
-                .get(&id)
-                .and_then(|j| j.next_fire)
-                .map_or(false, |t| now >= t);
+            let should_fire = self.cron_jobs.get(&id).map_or(false, |j| {
+                !j.startup_hold && j.next_fire.is_some_and(|t| now >= t)
+            });
 
             if should_fire {
                 if let Some(job) = self.cron_jobs.get_mut(&id) {
@@ -279,14 +366,22 @@ impl Scheduler {
     }
 
     /// Get the next time any event will fire, if any.
+    ///
+    /// Held startup entries are ignored: they cannot fire on their own, and
+    /// counting them would make the next wake "now" for the whole grace
+    /// window.
     pub fn next_wake(&self) -> Option<Instant> {
-        let next_reminder = self.reminders.iter().next().map(|(key, _)| {
-            self.epoch + Duration::from_millis(*key)
-        });
+        let next_reminder = self
+            .reminders
+            .iter()
+            .filter(|(_, rs)| rs.iter().any(|r| r.startup_hold.is_none()))
+            .map(|(key, _)| self.epoch + Duration::from_millis(*key))
+            .min();
 
         let next_cron = self
             .cron_jobs
             .values()
+            .filter(|j| !j.startup_hold)
             .filter_map(|j| j.next_fire)
             .min();
 

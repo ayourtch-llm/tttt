@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::injected_enter::PendingEnter;
 use crate::pending_input::{PendingInput, SchedulerInputConfig};
-use crate::reload::{self, SavedState, SavedSession, SavedCronJob, SavedReminder, SavedWatcher};
+use crate::reload::{self, SavedState, SavedSession, SavedCronJob, SavedReminder, SavedMissedSummary, SavedWatcher};
 use crate::schedule_persist::{self, PendingStartupItem, PersistSetup};
 use crossterm::{
     event::{DisableMouseCapture, EnableMouseCapture},
@@ -1127,16 +1127,21 @@ impl App {
         }
     }
 
-    /// Restore cron jobs from saved state.
+    /// Restore cron jobs from saved state, keeping their original ids so
+    /// list/delete/cancel keep working across a reload. A job that was still
+    /// held by the startup grace window keeps its hold (visible but not
+    /// fired); a normal job re-arms one interval out, as before.
     pub fn restore_cron_jobs(&self, cron_jobs: &[reload::SavedCronJob]) {
         let mut sched = self.scheduler.lock().unwrap();
         let now = std::time::Instant::now();
         for job in cron_jobs {
-            if let Err(e) = sched.add_cron(
+            if let Err(e) = sched.restore_cron(
+                job.id.clone(),
                 job.expression.clone(),
                 job.command.clone(),
                 job.session_id.clone(),
                 job.if_busy,
+                job.startup_hold,
                 now,
             ) {
                 eprintln!("Warning: failed to restore cron job {}: {}", job.id, e);
@@ -1148,7 +1153,9 @@ impl App {
     /// so cancels by id keep working across a reload. Reminders that came due
     /// during the reload window fire once on the first tick (their wall-clock
     /// due time is preserved; lateness is at most the reload duration).
-    /// Sessions survive execv, so no session-identity check is needed here.
+    /// A reminder still held by the startup grace window keeps its hold (its
+    /// lateness prefix and original due time travel with it). Sessions
+    /// survive execv, so no session-identity check is needed here.
     pub fn restore_reminders(&self, reminders: &[reload::SavedReminder]) {
         let mut sched = self.scheduler.lock().unwrap();
         for r in reminders {
@@ -1158,7 +1165,20 @@ impl App {
                 r.message.clone(),
                 r.session_id.clone(),
                 fire_at,
+                r.startup_hold.clone(),
             );
+        }
+    }
+
+    /// Restore "[missed while down]" summaries that had not been delivered
+    /// before a live reload. They stay one-shot startup injects (never listed
+    /// in the scheduler) and are released by the same grace rule as before.
+    pub fn restore_missed_summaries(&mut self, summaries: &[reload::SavedMissedSummary]) {
+        for s in summaries {
+            self.pending_startup.push(schedule_persist::PendingStartupItem::MissedSummary {
+                text: s.text.clone(),
+                target: s.target.clone(),
+            });
         }
     }
 
@@ -1600,7 +1620,8 @@ impl App {
         }
         drop(mgr);
 
-        // Save cron jobs from scheduler
+        // Save cron jobs from scheduler (held startup entries included: a
+        // cron held by the grace window keeps its hold across the reload).
         let cron_jobs: Vec<SavedCronJob> = {
             let sched = self.scheduler.lock().unwrap();
             sched.list_cron().iter().map(|job| SavedCronJob {
@@ -1609,11 +1630,14 @@ impl App {
                 command: job.command.clone(),
                 session_id: job.session_id.clone(),
                 if_busy: job.if_busy,
+                startup_hold: job.startup_hold,
             }).collect()
         };
 
         // Save pending reminders (previously ephemeral and lost). Fire times
-        // are wall-clock so they stay correct across the execv.
+        // are wall-clock so they stay correct across the execv. A reminder
+        // still held by the startup grace window keeps its hold metadata
+        // (original due time + lateness), so the prefix survives too.
         let reminders: Vec<SavedReminder> = {
             let sched = self.scheduler.lock().unwrap();
             sched
@@ -1625,9 +1649,24 @@ impl App {
                     message: r.message,
                     session_id: r.session_id,
                     fire_at_unix: r.fire_at_unix,
+                    startup_hold: r.startup_hold,
                 })
                 .collect()
         };
+
+        // Save "[missed while down]" summaries that have not been delivered
+        // yet, so a reload inside the grace window does not lose them.
+        let missed_summaries: Vec<SavedMissedSummary> = self
+            .pending_startup
+            .iter()
+            .filter_map(|i| match i {
+                PendingStartupItem::MissedSummary { text, target } => Some(SavedMissedSummary {
+                    text: text.clone(),
+                    target: target.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
 
         // Save notification watchers
         let watchers: Vec<SavedWatcher> = {
@@ -1650,6 +1689,7 @@ impl App {
             next_session_id: self.sessions.lock().unwrap().next_id(),
             cron_jobs,
             reminders,
+            missed_summaries,
             watchers,
             scratchpad: self.scratchpad.lock().unwrap().clone(),
             sidebar_messages: self.sidebar_messages.lock().unwrap().clone(),
@@ -3213,19 +3253,29 @@ impl App {
         self.deferred_scheduler_events = still_deferred;
     }
 
-    /// Release pending startup fires (late reminders, overdue crons, the
-    /// missed summary) once the startup grace period passes for their target:
-    /// the session has been output-idle for `GRACE_IDLE_SECS`, or
+    /// Release startup fires once the startup grace period passes for their
+    /// target: the session has been output-idle for `GRACE_IDLE_SECS`, or
     /// `GRACE_MAX_SECS` after start at most.
+    ///
+    /// Late reminders and overdue crons live IN the scheduler during the
+    /// window (held: visible to cron_list/reminder_list, cancellable — a
+    /// delete cancels the held fire); each loop pass the still-held entries
+    /// are checked for release and delivered through the normal scheduler
+    /// paths. The missed summary stays an app-side one-shot inject.
     fn drain_pending_startup(&mut self) {
-        if self.pending_startup.is_empty() {
-            return;
-        }
         let now = Instant::now();
         let started = self.server_start_time;
+        let mut candidates = {
+            let sched = self.scheduler.lock().unwrap();
+            schedule_persist::held_startup_items(&sched)
+        };
+        candidates.append(&mut self.pending_startup);
+        if candidates.is_empty() {
+            return;
+        }
         let sessions = Arc::clone(&self.sessions);
         let (waiting, ready) = schedule_persist::split_ready(
-            std::mem::take(&mut self.pending_startup),
+            candidates,
             now,
             started,
             |sid| {
@@ -3236,7 +3286,12 @@ impl App {
                 mgr.get(&id).ok().map(|s| s.idle_seconds())
             },
         );
-        self.pending_startup = waiting;
+        // Held entries that are still waiting simply stay held in the
+        // scheduler; only summaries are kept app-side.
+        self.pending_startup = waiting
+            .into_iter()
+            .filter(|i| matches!(i, schedule_persist::PendingStartupItem::MissedSummary { .. }))
+            .collect();
         if ready.is_empty() {
             return;
         }
@@ -3250,9 +3305,16 @@ impl App {
     }
 
     /// Deliver one released startup item through the normal scheduler paths.
+    /// The held scheduler entry is removed first: if the user deleted the
+    /// entry during the grace window the remove fails and it never fires.
     fn deliver_startup_item(&mut self, item: PendingStartupItem) {
         match item {
             PendingStartupItem::LateReminder { entry, lateness_secs } => {
+                // Cancel the held copy; a reminder cancelled during the
+                // window must never fire.
+                if self.scheduler.lock().unwrap().remove_reminder(&entry.id).is_err() {
+                    return;
+                }
                 let _ = self.logger.log_event(&LogEvent::new(
                     "scheduler".to_string(), LogDirection::Meta,
                     format!("LATE REMINDER ({}s): {}", lateness_secs, entry.message).into_bytes(),
@@ -3261,6 +3323,11 @@ impl App {
                 self.handle_scheduler_event(event);
             }
             PendingStartupItem::OverdueCron { entry } => {
+                // Remove the held copy; a cron deleted during the window
+                // must never fire (and must not be re-armed either).
+                if self.scheduler.lock().unwrap().remove_cron(&entry.id).is_err() {
+                    return;
+                }
                 let _ = self.logger.log_event(&LogEvent::new(
                     "scheduler".to_string(), LogDirection::Meta,
                     format!("OVERDUE CRON[{}]: {}", entry.id, entry.command).into_bytes(),
@@ -3291,6 +3358,8 @@ impl App {
 
     /// Rewrite the state file when the cron/reminder set changed (opt-in via
     /// --state-file; a no-op without the flag or when the lock was held).
+    /// The snapshot comes from the scheduler, which includes the held
+    /// startup entries with their original wall-clock times.
     fn maybe_write_state_file(&mut self) {
         if self.persist.is_none() {
             return;
@@ -3298,9 +3367,7 @@ impl App {
         let sched = Arc::clone(&self.scheduler);
         let sessions = Arc::clone(&self.sessions);
         let mut handle = self.persist.take();
-        let pending = std::mem::take(&mut self.pending_startup);
-        schedule_persist::maybe_write_state(&mut handle, &sched, &sessions, &pending);
-        self.pending_startup = pending;
+        schedule_persist::maybe_write_state(&mut handle, &sched, &sessions);
         self.persist = handle;
     }
 
@@ -4004,6 +4071,7 @@ mod tests {
             command: "check".to_string(),
             session_id: Some("pty-1".to_string()),
             if_busy: tttt_scheduler::BusyPolicy::Drop,
+            startup_hold: false,
         }];
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4014,6 +4082,7 @@ mod tests {
             message: "after reload".to_string(),
             session_id: None,
             fire_at_unix: now_unix + 60,
+            startup_hold: None,
         }];
         app.restore_cron_jobs(&crons);
         app.restore_reminders(&reminders);
@@ -4036,6 +4105,168 @@ mod tests {
                 .unwrap(),
             "cron-2"
         );
+    }
+
+    // --- FIX1: pending startup items survive a live reload, no double fire ---
+
+    /// Write a state file with one overdue cron and one late reminder, and
+    /// load it into `app` via the real fresh-start path.
+    fn setup_held_startup_items(app: &mut App, path: &std::path::Path) {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let state = tttt_scheduler::PersistedState {
+            version: tttt_scheduler::STATE_VERSION,
+            next_reminder_id: 2,
+            next_cron_id: 2,
+            reminders: vec![tttt_scheduler::PersistedReminder {
+                id: "reminder-1".into(),
+                message: "launch the GPU job".into(),
+                session_id: None,
+                session_command: None,
+                fire_at_unix: now_unix - 1800, // late, within max
+                startup_hold: None,
+            }],
+            crons: vec![tttt_scheduler::PersistedCron {
+                id: "cron-1".into(),
+                expression: "10s".into(),
+                command: "ping".into(),
+                session_id: None,
+                session_command: None,
+                if_busy: tttt_scheduler::BusyPolicy::Drop,
+                next_fire_unix: now_unix - 3600, // overdue
+            }],
+        };
+        std::fs::write(path, serde_json::to_string(&state).unwrap()).unwrap();
+        let setup = crate::schedule_persist::setup_persistence(
+            Some(path),
+            false,
+            &app.shared_scheduler(),
+            &app.shared_sessions(),
+            3600,
+        );
+        app.set_persistence(setup);
+    }
+
+    #[test]
+    fn live_reload_during_grace_survives_without_double_fire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app1 = viewer_test_app();
+        setup_held_startup_items(&mut app1, &path);
+
+        // During the grace window both items are visible in the scheduler
+        // (cron_list / reminder_list show them with their original ids).
+        {
+            let s = app1.scheduler.lock().unwrap();
+            assert_eq!(s.cron_count(), 1);
+            assert_eq!(s.list_cron()[0].id, "cron-1");
+            assert_eq!(s.reminder_count(), 1);
+        }
+
+        // Live reload: the held entries are saved WITH their hold state.
+        let saved = app1.prepare_reload().expect("prepare_reload");
+        assert_eq!(saved.cron_jobs.len(), 1);
+        assert!(saved.cron_jobs[0].startup_hold, "held cron saved held");
+        assert_eq!(saved.reminders.len(), 1);
+        let hold = saved.reminders[0].startup_hold.as_ref().expect("held reminder saved held");
+        assert_eq!(hold.lateness_secs, 1800);
+
+        // ...and restored WITH their hold state into the new process.
+        let mut app2 = viewer_test_app();
+        app2.restore_cron_jobs(&saved.cron_jobs);
+        app2.restore_reminders(&saved.reminders);
+        {
+            let mut s = app2.scheduler.lock().unwrap();
+            assert_eq!(s.cron_count(), 1);
+            assert!(s.list_cron()[0].startup_hold);
+            assert_eq!(s.list_cron()[0].id, "cron-1", "original id survives");
+            assert_eq!(s.reminder_count(), 1);
+            // Held: nothing fires on a tick.
+            let e = Instant::now();
+            assert!(s.tick(e + std::time::Duration::from_secs(5)).is_empty());
+        }
+
+        // The grace rule releases them: the cron fires once and is re-armed
+        // on its normal interval; the reminder fires once and is consumed.
+        app2.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app2.drain_pending_startup();
+        let next_fire = {
+            let s = app2.scheduler.lock().unwrap();
+            assert_eq!(s.reminder_count(), 0, "late reminder fired once");
+            assert_eq!(s.cron_count(), 1);
+            assert!(!s.list_cron()[0].startup_hold, "hold cleared after release");
+            s.list_cron()[0].next_fire
+        };
+        assert!(next_fire.is_some());
+        // A second drain must not fire or re-arm anything again.
+        app2.drain_pending_startup();
+        {
+            let mut s = app2.scheduler.lock().unwrap();
+            assert_eq!(s.list_cron()[0].next_fire, next_fire, "no double fire");
+            // Count fires: exactly one per interval from now on.
+            let now = Instant::now();
+            let events = s.tick(now + std::time::Duration::from_secs(10));
+            assert_eq!(events.len(), 1, "one fire per interval");
+            assert!(matches!(events[0], tttt_scheduler::SchedulerEvent::CronFired(ref j) if j.id == "cron-1"));
+            assert!(s.tick(now + std::time::Duration::from_secs(15)).is_empty());
+            assert_eq!(s.tick(now + std::time::Duration::from_secs(25)).len(), 1);
+        }
+    }
+
+    #[test]
+    fn deletes_during_grace_cancel_held_startup_fires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        setup_held_startup_items(&mut app, &path);
+
+        // Delete both during the grace window (what cron_delete and
+        // reminder_cancel do through the shared scheduler).
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            s.remove_cron("cron-1").unwrap();
+            s.remove_reminder("reminder-1").unwrap();
+        }
+
+        // Release point: nothing fires, nothing is re-created, and the
+        // state file no longer contains the deleted entries.
+        app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app.drain_pending_startup();
+        app.maybe_write_state_file();
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            assert_eq!(s.cron_count(), 0);
+            assert_eq!(s.reminder_count(), 0);
+            assert!(s.tick(Instant::now() + std::time::Duration::from_secs(120)).is_empty());
+        }
+        let written: tttt_scheduler::PersistedState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(written.crons.is_empty(), "deleted cron left the file");
+        assert!(written.reminders.is_empty(), "cancelled reminder left the file");
+    }
+
+    #[test]
+    fn missed_summary_survives_a_live_reload() {
+        let mut app1 = viewer_test_app();
+        app1.pending_startup.push(PendingStartupItem::MissedSummary {
+            text: "[missed while down] reminder-9 (x)".into(),
+            target: None,
+        });
+
+        let saved = app1.prepare_reload().expect("prepare_reload");
+        assert_eq!(saved.missed_summaries.len(), 1);
+
+        let mut app2 = viewer_test_app();
+        assert!(app2.pending_startup.is_empty());
+        app2.restore_missed_summaries(&saved.missed_summaries);
+        assert_eq!(app2.pending_startup.len(), 1);
+
+        // Delivered once after the reload, then gone.
+        app2.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app2.drain_pending_startup();
+        assert!(app2.pending_startup.is_empty());
     }
 
     #[test]
