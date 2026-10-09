@@ -29,8 +29,13 @@ pub struct SavedState {
     /// SessionManager's next_id counter.
     pub next_session_id: u64,
 
-    /// Cron jobs to restore (reminders are ephemeral and lost).
+    /// Cron jobs to restore.
     pub cron_jobs: Vec<SavedCronJob>,
+
+    /// Pending reminders to restore (wall-clock fire times). Reminders used
+    /// to be ephemeral and lost on reload; they now survive.
+    #[serde(default)]
+    pub reminders: Vec<SavedReminder>,
 
     /// Notification watchers to restore.
     pub watchers: Vec<SavedWatcher>,
@@ -89,6 +94,16 @@ pub struct SavedCronJob {
     pub if_busy: tttt_scheduler::BusyPolicy,
 }
 
+/// Saved pending reminder. Fire time is wall-clock (unix epoch seconds):
+/// `Instant` is process-local and meaningless after execv.
+#[derive(Serialize, Deserialize)]
+pub struct SavedReminder {
+    pub id: String,
+    pub message: String,
+    pub session_id: Option<String>,
+    pub fire_at_unix: u64,
+}
+
 /// Saved notification watcher.
 #[derive(Serialize, Deserialize)]
 pub struct SavedWatcher {
@@ -100,8 +115,9 @@ pub struct SavedWatcher {
     pub one_shot: bool,
 }
 
-/// Current format version.
-pub const STATE_VERSION: u32 = 1;
+/// Current format version. v2 adds `reminders` (older v1 files still load:
+/// the field is `#[serde(default)]`, so v1 restores simply have no reminders).
+pub const STATE_VERSION: u32 = 2;
 
 /// Environment variable pointing to the restore state file.
 pub const RESTORE_ENV_VAR: &str = "TTTT_RESTORE_FILE";
@@ -277,6 +293,12 @@ mod tests {
                 session_id: Some("pty-1".to_string()),
                 if_busy: tttt_scheduler::BusyPolicy::Drop,
             }],
+            reminders: vec![SavedReminder {
+                id: "reminder-1".to_string(),
+                message: "check the ovens".to_string(),
+                session_id: Some("pty-1".to_string()),
+                fire_at_unix: 1_760_000_000,
+            }],
             watchers: vec![SavedWatcher {
                 id: "notify-1".to_string(),
                 watch_session_id: "pty-1".to_string(),
@@ -312,9 +334,76 @@ mod tests {
         );
         assert_eq!(restored.active_session, Some("pty-1".to_string()));
         assert_eq!(restored.cron_jobs.len(), 1);
+        assert_eq!(restored.reminders.len(), 1);
+        assert_eq!(restored.reminders[0].id, "reminder-1");
+        assert_eq!(restored.reminders[0].fire_at_unix, 1_760_000_000);
         assert_eq!(restored.watchers.len(), 1);
         assert_eq!(restored.scratchpad.get("key1").unwrap(), "value1");
         assert_eq!(restored.sidebar_messages, vec!["hello", "world"]);
+    }
+
+    #[test]
+    fn test_saved_state_v1_without_reminders_still_loads() {
+        // A v1 state file (written before reminders were persisted) has no
+        // `reminders` field; it must keep loading, with zero reminders.
+        let json = format!(
+            r#"{{
+                "version": 1,
+                "sessions": [],
+                "active_session": null,
+                "session_order": [],
+                "next_session_id": 1,
+                "cron_jobs": [],
+                "watchers": [],
+                "scratchpad": {{}},
+                "config": {{}},
+                "screen_cols": 80,
+                "screen_rows": 24
+            }}"#
+        );
+        let restored: SavedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.version, 1);
+        assert!(restored.reminders.is_empty());
+        assert!(restored.cron_jobs.is_empty());
+    }
+
+    #[test]
+    fn test_saved_state_reminders_roundtrip() {
+        let state = SavedState {
+            version: STATE_VERSION,
+            sessions: vec![],
+            active_session: None,
+            session_order: vec![],
+            next_session_id: 1,
+            cron_jobs: vec![],
+            reminders: vec![
+                SavedReminder {
+                    id: "reminder-2".to_string(),
+                    message: "ping".to_string(),
+                    session_id: None,
+                    fire_at_unix: 1234567890,
+                },
+                SavedReminder {
+                    id: "reminder-7".to_string(),
+                    message: "pong".to_string(),
+                    session_id: Some("pty-3".to_string()),
+                    fire_at_unix: 1234569999,
+                },
+            ],
+            watchers: vec![],
+            scratchpad: HashMap::new(),
+            sidebar_messages: vec![],
+            config: Config::default(),
+            screen_cols: 80,
+            screen_rows: 24,
+            restart_root: false,
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: SavedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.reminders.len(), 2);
+        assert_eq!(restored.reminders[1].id, "reminder-7");
+        assert_eq!(restored.reminders[1].session_id, Some("pty-3".to_string()));
+        assert_eq!(restored.reminders[1].fire_at_unix, 1234569999);
     }
 
     #[test]
@@ -326,6 +415,7 @@ mod tests {
             session_order: vec![],
             next_session_id: 1,
             cron_jobs: vec![],
+            reminders: vec![],
             watchers: vec![],
             scratchpad: HashMap::new(),
             sidebar_messages: vec![],
