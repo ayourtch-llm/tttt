@@ -3993,6 +3993,52 @@ mod tests {
     }
 
     #[test]
+    fn reload_restores_crons_and_reminders_with_original_ids() {
+        let app = viewer_test_app();
+        // What run_restored does after an execv: SavedCronJob/SavedReminder
+        // lists (reminders previously ephemeral and lost) go back into the
+        // scheduler with their original ids.
+        let crons = vec![SavedCronJob {
+            id: "cron-1".to_string(),
+            expression: "10s".to_string(),
+            command: "check".to_string(),
+            session_id: Some("pty-1".to_string()),
+            if_busy: tttt_scheduler::BusyPolicy::Drop,
+        }];
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let reminders = vec![SavedReminder {
+            id: "reminder-4".to_string(),
+            message: "after reload".to_string(),
+            session_id: None,
+            fire_at_unix: now_unix + 60,
+        }];
+        app.restore_cron_jobs(&crons);
+        app.restore_reminders(&reminders);
+
+        let mut sched = app.scheduler.lock().unwrap();
+        assert_eq!(sched.cron_count(), 1);
+        assert_eq!(sched.reminder_count(), 1);
+        // Same ids, so cancels by id keep working after the reload.
+        assert!(sched.remove_reminder("reminder-4").is_ok());
+        assert!(sched.remove_cron("cron-1").is_ok());
+        // New ids never collide with restored ones.
+        let e = Instant::now();
+        assert_eq!(
+            sched.add_reminder("n".to_string(), None, e + std::time::Duration::from_secs(5)),
+            "reminder-5"
+        );
+        assert_eq!(
+            sched
+                .add_cron("5s".to_string(), "n".to_string(), None, tttt_scheduler::BusyPolicy::Drop, e)
+                .unwrap(),
+            "cron-2"
+        );
+    }
+
+    #[test]
     fn stalled_viewer_update_is_bounded_and_releases_sessions() {
         use std::io::{Read, Write};
         use std::net::Shutdown;
