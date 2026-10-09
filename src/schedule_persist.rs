@@ -19,6 +19,12 @@
 //!   overdue cron fires exactly once and then continues on its normal
 //!   interval. Reminders older than `--late-reminder-max` are NOT fired;
 //!   they are reported in one "[missed while down]" inject.
+//! - When `--inject-file` is configured (FIX1b), held items for the root
+//!   session are released only after the STARTUP inject has actually been
+//!   typed into that session, then after the same 10 s output-idle — the
+//!   90 s cap counts from the STARTUP delivery. Missing file, failed
+//!   delivery, items for other sessions and no-flag setups keep the plain
+//!   rule above.
 //! - After an execv live reload the SavedState WINS and the file is not read;
 //!   it is rewritten from the restored set instead. Held entries survive the
 //!   reload with their hold state (the sessions never died, but the grace
@@ -274,19 +280,87 @@ impl PendingStartupItem {
         }
         matches!(output_idle, Some(idle) if idle >= GRACE_IDLE_SECS as f64)
     }
+
+    /// FIX1b grace for a root item after the STARTUP inject was typed there:
+    /// ready when the session has THEN been output-idle for
+    /// `GRACE_IDLE_SECS`, with the `GRACE_MAX_SECS` cap counting from the
+    /// delivery, not from process start. Idle credit is counted from the
+    /// delivery too — quiet earned before the typing does not count, because
+    /// the agent only starts reading its handoff once the text is typed.
+    fn is_ready_after_startup_inject(
+        &self,
+        now: Instant,
+        delivered_at: Instant,
+        output_idle: Option<f64>,
+    ) -> bool {
+        let since = now.saturating_duration_since(delivered_at);
+        if since >= Duration::from_secs(GRACE_MAX_SECS) {
+            return true;
+        }
+        let since_secs = since.as_secs_f64();
+        matches!(output_idle, Some(idle) if idle.min(since_secs) >= GRACE_IDLE_SECS as f64)
+    }
+}
+
+/// FIX1b: the `--inject-file` STARTUP handoff, used to gate the release of
+/// held startup items for the root session: a restored fire must not reach
+/// the agent before the STARTUP inject (its handoff) has been typed.
+/// Items aimed at other sessions, and every fallback case (no inject-file,
+/// missing file, failed delivery) keep today's rule.
+pub(crate) struct StartupInjectGate {
+    /// The session the STARTUP inject is typed into (the root session).
+    pub root_session: String,
+    /// The first session — the fallback target of items with no session id;
+    /// needed to decide which items the gate applies to.
+    pub fallback_session: Option<String>,
+    /// When the STARTUP text was actually typed into `root_session`; `None`
+    /// while the watcher is armed but the prompt has not matched yet.
+    pub delivered_at: Option<Instant>,
 }
 
 /// Partition pending startup items into (still-waiting, ready-to-deliver).
+///
+/// With `gate` (FIX1b: `--inject-file` configured and its watcher armed),
+/// items whose effective target is the root session are released only after
+/// the STARTUP inject has actually been typed there (`delivered_at`), and
+/// then obey the grace rule counting from that delivery. While the inject is
+/// still pending they wait with no cap. All other items (other target
+/// sessions, or no gate at all) follow today's rule.
 pub(crate) fn split_ready(
     items: Vec<PendingStartupItem>,
     now: Instant,
     started: Instant,
+    gate: Option<&StartupInjectGate>,
     mut output_idle: impl FnMut(Option<&str>) -> Option<f64>,
 ) -> (Vec<PendingStartupItem>, Vec<PendingStartupItem>) {
     let mut waiting = Vec::new();
     let mut ready = Vec::new();
     for item in items {
         let idle = output_idle(item.target_session());
+        if let Some(g) = gate {
+            let for_root = match item.target_session() {
+                None => g.fallback_session.as_deref() == Some(g.root_session.as_str()),
+                Some(sid) => sid == g.root_session,
+            };
+            if for_root {
+                match g.delivered_at {
+                    // STARTUP not typed yet: hold, with no cap (the cap
+                    // counts from the delivery, which has not happened).
+                    None => {
+                        waiting.push(item);
+                        continue;
+                    }
+                    Some(delivered_at) => {
+                        if item.is_ready_after_startup_inject(now, delivered_at, idle) {
+                            ready.push(item);
+                        } else {
+                            waiting.push(item);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
         if item.is_ready(now, started, idle) {
             ready.push(item);
         } else {
@@ -1352,29 +1426,49 @@ mod tests {
         };
 
         // Not ready: session exists but was outputting 3 s ago.
-        let (waiting, ready) =
-            split_ready(vec![item(Some("pty-1"))], Instant::now(), started, |_| Some(3.0));
+        let (waiting, ready) = split_ready(
+            vec![item(Some("pty-1"))],
+            Instant::now(),
+            started,
+            None,
+            |_| Some(3.0),
+        );
         assert!(waiting.len() == 1 && ready.is_empty());
 
         // Ready: output-idle for 10 s.
-        let (waiting, ready) =
-            split_ready(vec![item(Some("pty-1"))], Instant::now(), started, |_| Some(10.0));
+        let (waiting, ready) = split_ready(
+            vec![item(Some("pty-1"))],
+            Instant::now(),
+            started,
+            None,
+            |_| Some(10.0),
+        );
         assert!(waiting.is_empty() && ready.len() == 1);
 
         // Not ready: target session does not exist yet, before the cap.
-        let (waiting, ready) =
-            split_ready(vec![item(Some("pty-1"))], Instant::now(), started, |_| None);
+        let (waiting, ready) = split_ready(
+            vec![item(Some("pty-1"))],
+            Instant::now(),
+            started,
+            None,
+            |_| None,
+        );
         assert!(waiting.len() == 1 && ready.is_empty());
 
         // Hard cap: 90 s after start, delivered even if never idle.
         let later = started + Duration::from_secs(90);
-        let (waiting, ready) = split_ready(vec![item(Some("pty-1"))], later, started, |_| None);
+        let (waiting, ready) = split_ready(vec![item(Some("pty-1"))], later, started, None, |_| None);
         assert!(waiting.is_empty() && ready.len() == 1);
 
         // First-session fallback (target None) uses the fallback session's
         // idle time, whatever the closure reports.
-        let (waiting, ready) =
-            split_ready(vec![item(None)], Instant::now(), started, |_| Some(11.0));
+        let (waiting, ready) = split_ready(
+            vec![item(None)],
+            Instant::now(),
+            started,
+            None,
+            |_| Some(11.0),
+        );
         assert!(waiting.is_empty() && ready.len() == 1);
 
         // Overdue crons and the missed summary obey the same grace.
@@ -1397,11 +1491,183 @@ mod tests {
             vec![cron_item.clone(), summary_item.clone()],
             Instant::now(),
             started,
+            None,
             |_| Some(1.0),
         );
         assert_eq!(waiting.len(), 2);
-        let (waiting, ready) =
-            split_ready(vec![cron_item, summary_item], Instant::now(), started, |_| Some(30.0));
+        let (waiting, ready) = split_ready(
+            vec![cron_item, summary_item],
+            Instant::now(),
+            started,
+            None,
+            |_| Some(30.0),
+        );
         assert!(waiting.is_empty() && ready.len() == 2);
+    }
+
+    // --- FIX1b: the startup hold is tied to the STARTUP inject ---
+
+    fn gate(root: &str, fallback: Option<&str>, delivered_at: Option<Instant>) -> StartupInjectGate {
+        StartupInjectGate {
+            root_session: root.to_string(),
+            fallback_session: fallback.map(str::to_string),
+            delivered_at,
+        }
+    }
+
+    fn overdue_cron_item(sid: Option<&str>) -> PendingStartupItem {
+        PendingStartupItem::OverdueCron {
+            entry: PersistedCron {
+                id: "cron-1".into(),
+                expression: "10s".into(),
+                command: "tick".into(),
+                session_id: sid.map(str::to_string),
+                session_command: None,
+                if_busy: BusyPolicy::Drop,
+                next_fire_unix: now_unix() - 30,
+            },
+        }
+    }
+
+    #[test]
+    fn startup_inject_gate_holds_root_items_until_the_inject_is_typed() {
+        let started = Instant::now();
+        // Armed, not typed yet: a held cron for the root session is NOT
+        // released even after 90 s (and 180 s) from process start — the cap
+        // counts from the STARTUP delivery, which has not happened.
+        let g = gate("pty-1", Some("pty-1"), None);
+        let (waiting, ready) = split_ready(
+            vec![overdue_cron_item(Some("pty-1")), overdue_cron_item(None)],
+            started + Duration::from_secs(90),
+            started,
+            Some(&g),
+            |_| None,
+        );
+        assert!(ready.is_empty(), "no release before the STARTUP inject");
+        assert_eq!(waiting.len(), 2, "explicit root target and first-session fallback both wait");
+
+        let (waiting, ready) = split_ready(
+            vec![overdue_cron_item(Some("pty-1"))],
+            started + Duration::from_secs(180),
+            started,
+            Some(&g),
+            |_| Some(60.0),
+        );
+        assert!(ready.is_empty() && waiting.len() == 1);
+    }
+
+    #[test]
+    fn startup_inject_release_after_delivery_needs_idle_from_the_delivery() {
+        let started = Instant::now();
+        let item = PendingStartupItem::LateReminder {
+            entry: PersistedReminder {
+                id: "reminder-1".into(),
+                message: "m".into(),
+                session_id: Some("pty-1".into()),
+                session_command: None,
+                fire_at_unix: now_unix() - 30,
+                startup_hold: None,
+            },
+            lateness_secs: 30,
+        };
+        // Typed 5 s after process start.
+        let delivered = started + Duration::from_secs(5);
+        let g = gate("pty-1", Some("pty-1"), Some(delivered));
+
+        // Straight after typing: idle credit earned BEFORE the delivery does
+        // not count — the session must first be quiet for 10 s after it.
+        let (waiting, ready) = split_ready(
+            vec![item.clone()],
+            delivered + Duration::from_secs(3),
+            started,
+            Some(&g),
+            |_| Some(30.0),
+        );
+        assert!(ready.is_empty() && waiting.len() == 1);
+
+        // Typed + 10 s output-idle: released.
+        let (waiting, ready) = split_ready(
+            vec![item.clone()],
+            delivered + Duration::from_secs(10),
+            started,
+            Some(&g),
+            |_| Some(10.0),
+        );
+        assert!(waiting.is_empty() && ready.len() == 1);
+
+        // The agent answered the handoff and only went quiet 4 s ago: waiting.
+        let (waiting, ready) = split_ready(
+            vec![item.clone()],
+            delivered + Duration::from_secs(30),
+            started,
+            Some(&g),
+            |_| Some(4.0),
+        );
+        assert!(ready.is_empty() && waiting.len() == 1);
+
+        // Quiet again for 10 s after answering: released.
+        let (waiting, ready) = split_ready(
+            vec![item],
+            delivered + Duration::from_secs(30),
+            started,
+            Some(&g),
+            |_| Some(10.0),
+        );
+        assert!(waiting.is_empty() && ready.len() == 1);
+    }
+
+    #[test]
+    fn startup_inject_cap_counts_from_delivery_not_process_start() {
+        let started = Instant::now();
+        let item = overdue_cron_item(Some("pty-1"));
+        // Typed 80 s after start: 15 s later the old process-start cap (90 s)
+        // would have released long ago, but the cap now has 75 s to go.
+        let delivered = started + Duration::from_secs(80);
+        let g = gate("pty-1", Some("pty-1"), Some(delivered));
+        let (waiting, ready) = split_ready(
+            vec![item.clone()],
+            started + Duration::from_secs(95),
+            started,
+            Some(&g),
+            |_| Some(1.0),
+        );
+        assert!(ready.is_empty() && waiting.len() == 1, "90 s after START, not after delivery");
+
+        // GRACE_MAX_SECS after the DELIVERY: released even if never idle.
+        let (waiting, ready) = split_ready(
+            vec![item],
+            delivered + Duration::from_secs(GRACE_MAX_SECS),
+            started,
+            Some(&g),
+            |_| None,
+        );
+        assert!(waiting.is_empty() && ready.len() == 1);
+    }
+
+    #[test]
+    fn other_sessions_keep_todays_rule_while_the_gate_is_armed() {
+        let started = Instant::now();
+        let item = PendingStartupItem::OverdueCron {
+            entry: PersistedCron {
+                id: "cron-2".into(),
+                expression: "10s".into(),
+                command: "tick".into(),
+                session_id: Some("pty-2".into()),
+                session_command: None,
+                if_busy: BusyPolicy::Drop,
+                next_fire_unix: now_unix() - 30,
+            },
+        };
+        // Armed, not typed: an item for ANOTHER session follows today's rule
+        // and is released by the 90 s process-start cap.
+        let g = gate("pty-1", Some("pty-1"), None);
+        let (waiting, ready) = split_ready(
+            vec![item],
+            started + Duration::from_secs(90),
+            started,
+            Some(&g),
+            |_| None,
+        );
+        assert!(waiting.is_empty() && ready.len() == 1);
     }
 }

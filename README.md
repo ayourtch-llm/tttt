@@ -67,7 +67,11 @@ All of this happened in a single 3-hour session where 16 features were implement
   overdue crons are visible right away in `tttt_reminder_list` / `tttt_cron_list` with their original
   ids (held: they do not fire and can be cancelled/deleted) and fire after the agent has been
   output-idle for 10 s (at most 90 s after start); late reminders are prefixed with the
-  lateness and original due time, e.g. `[late 13h02m, was due 2026-10-09 19:57] `. Reminders later than
+  lateness and original due time, e.g. `[late 13h02m, was due 2026-10-09 19:57] `. When
+  `--inject-file` is configured, held items for the root session wait until the STARTUP handoff
+  has actually been typed into it, and the 90 s cap then counts from that delivery (a missing
+  inject file or a failed delivery falls back to the plain rule; items for other sessions are
+  never gated). Reminders later than
   `--late-reminder-max SECS` (default 3600) are not fired: they are reported in a single
   `[missed while down] ...` inject. Overdue crons fire exactly once (no catch-up storm) and then
   continue on their normal interval. An advisory lock on `PATH.lock` makes a second tttt pointed at the
