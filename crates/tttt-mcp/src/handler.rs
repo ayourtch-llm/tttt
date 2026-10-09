@@ -949,9 +949,21 @@ impl SchedulerToolHandler {
             .list_reminders(now)
             .iter()
             .map(|(r, remaining)| {
+                // A reminder held by the startup grace window (it came due
+                // while tttt was down) is shown with the same "[late ...,
+                // was due ...]" prefix its delivery will carry, so the
+                // reader sees at a glance that it is a stale action.
+                let message = match &r.startup_hold {
+                    Some(hold) => format!(
+                        "{}{}",
+                        tttt_scheduler::late_prefix(hold.lateness_secs, hold.was_due_unix),
+                        r.message
+                    ),
+                    None => r.message.clone(),
+                };
                 json!({
                     "id": r.id,
-                    "message": r.message,
+                    "message": message,
                     "session_id": r.session_id,
                     "fires_in_seconds": remaining.as_secs(),
                 })
@@ -2305,6 +2317,70 @@ mod tests {
         let result = handler.handle_tool_call("tttt_cron_list", &json!({})).unwrap();
         let jobs = result.as_array().unwrap();
         assert_eq!(jobs.len(), 2);
+    }
+
+    #[test]
+    fn scheduler_lists_show_held_startup_items_during_grace() {
+        // FIX1: during the startup grace window an overdue cron and a late
+        // reminder live IN the scheduler (held), so cron_list / reminder_list
+        // show them with their original ids — an agent that checks before
+        // re-creating does NOT create a duplicate that later double-fires.
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let state = tttt_scheduler::PersistedState {
+            version: tttt_scheduler::STATE_VERSION,
+            next_reminder_id: 2,
+            next_cron_id: 2,
+            reminders: vec![tttt_scheduler::PersistedReminder {
+                id: "reminder-1".into(),
+                message: "launch the GPU job".into(),
+                session_id: None,
+                session_command: None,
+                fire_at_unix: now_unix - 1800, // late (30 min), within max
+                startup_hold: None,
+            }],
+            crons: vec![tttt_scheduler::PersistedCron {
+                id: "cron-1".into(),
+                expression: "*/5".into(),
+                command: "check".into(),
+                session_id: None,
+                session_command: None,
+                if_busy: tttt_scheduler::BusyPolicy::Drop,
+                next_fire_unix: now_unix - 60, // overdue
+            }],
+        };
+        let mut sched = Scheduler::new();
+        sched.load_persisted(&state, 3600);
+        let mut handler = SchedulerToolHandler::new_owned(sched);
+
+        let result = handler.handle_tool_call("tttt_cron_list", &json!({})).unwrap();
+        let jobs = result.as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "cron_list shows the overdue cron during grace");
+        assert_eq!(jobs[0]["id"], "cron-1");
+        assert_eq!(jobs[0]["command"], "check");
+
+        let result = handler.handle_tool_call("tttt_reminder_list", &json!({})).unwrap();
+        let reminders = result.as_array().unwrap();
+        assert_eq!(reminders.len(), 1, "reminder_list shows the late reminder during grace");
+        assert_eq!(reminders[0]["id"], "reminder-1");
+        let message = reminders[0]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("[late 30m"),
+            "held reminder carries the late prefix: {message}"
+        );
+        assert!(message.ends_with("launch the GPU job"));
+
+        // Cancels by the original ids work during the window.
+        assert!(handler
+            .handle_tool_call("tttt_reminder_cancel", &json!({"reminder_id": "reminder-1"}))
+            .is_ok());
+        assert!(handler
+            .handle_tool_call("tttt_cron_delete", &json!({"job_id": "cron-1"}))
+            .is_ok());
+        let result = handler.handle_tool_call("tttt_cron_list", &json!({})).unwrap();
+        assert!(result.as_array().unwrap().is_empty());
     }
 
     #[test]

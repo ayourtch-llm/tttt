@@ -33,9 +33,16 @@ pub struct SavedState {
     pub cron_jobs: Vec<SavedCronJob>,
 
     /// Pending reminders to restore (wall-clock fire times). Reminders used
-    /// to be ephemeral and lost on reload; they now survive.
+    /// to be ephemeral and lost on reload; they now survive. Entries still
+    /// held by the startup grace window carry their hold metadata.
     #[serde(default)]
     pub reminders: Vec<SavedReminder>,
+
+    /// "[missed while down]" summaries that had not been delivered before
+    /// the reload; they are released after the reload by the same grace
+    /// rule. They stay one-shot startup injects (never listed).
+    #[serde(default)]
+    pub missed_summaries: Vec<SavedMissedSummary>,
 
     /// Notification watchers to restore.
     pub watchers: Vec<SavedWatcher>,
@@ -83,7 +90,9 @@ pub struct SavedSession {
     pub working_dir: Option<String>,
 }
 
-/// Saved cron job.
+/// Saved cron job. `startup_hold` marks a cron whose single catch-up fire
+/// was still held by the startup grace window when the state was saved: it
+/// is restored held (visible, deletable) and released by the grace rule.
 #[derive(Serialize, Deserialize)]
 pub struct SavedCronJob {
     pub id: String,
@@ -92,16 +101,30 @@ pub struct SavedCronJob {
     pub session_id: Option<String>,
     #[serde(default)]
     pub if_busy: tttt_scheduler::BusyPolicy,
+    #[serde(default)]
+    pub startup_hold: bool,
 }
 
 /// Saved pending reminder. Fire time is wall-clock (unix epoch seconds):
-/// `Instant` is process-local and meaningless after execv.
+/// `Instant` is process-local and meaningless after execv. `startup_hold`
+/// keeps a reminder that came due while tttt was down held across the
+/// reload (with its original due time and lateness for the "[late ...]"
+/// prefix); `None` for ordinary reminders.
 #[derive(Serialize, Deserialize)]
 pub struct SavedReminder {
     pub id: String,
     pub message: String,
     pub session_id: Option<String>,
     pub fire_at_unix: u64,
+    #[serde(default)]
+    pub startup_hold: Option<tttt_scheduler::StartupHold>,
+}
+
+/// A "[missed while down]" summary inject saved across a reload.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SavedMissedSummary {
+    pub text: String,
+    pub target: Option<String>,
 }
 
 /// Saved notification watcher.
@@ -117,6 +140,9 @@ pub struct SavedWatcher {
 
 /// Current format version. v2 adds `reminders` (older v1 files still load:
 /// the field is `#[serde(default)]`, so v1 restores simply have no reminders).
+/// Later v2 additions are likewise `#[serde(default)]`: the per-entry startup
+/// hold flags and `missed_summaries`, so any v2 file loads regardless of which
+/// version of the v2 writer produced it.
 pub const STATE_VERSION: u32 = 2;
 
 /// Environment variable pointing to the restore state file.
@@ -292,13 +318,16 @@ mod tests {
                 command: "check".to_string(),
                 session_id: Some("pty-1".to_string()),
                 if_busy: tttt_scheduler::BusyPolicy::Drop,
+                    startup_hold: false,
             }],
             reminders: vec![SavedReminder {
                 id: "reminder-1".to_string(),
                 message: "check the ovens".to_string(),
                 session_id: Some("pty-1".to_string()),
                 fire_at_unix: 1_760_000_000,
+                startup_hold: None,
             }],
+            missed_summaries: vec![],
             watchers: vec![SavedWatcher {
                 id: "notify-1".to_string(),
                 watch_session_id: "pty-1".to_string(),
@@ -382,14 +411,17 @@ mod tests {
                     message: "ping".to_string(),
                     session_id: None,
                     fire_at_unix: 1234567890,
+                startup_hold: None,
                 },
                 SavedReminder {
                     id: "reminder-7".to_string(),
                     message: "pong".to_string(),
                     session_id: Some("pty-3".to_string()),
                     fire_at_unix: 1234569999,
+                startup_hold: None,
                 },
             ],
+            missed_summaries: vec![],
             watchers: vec![],
             scratchpad: HashMap::new(),
             sidebar_messages: vec![],
@@ -407,6 +439,57 @@ mod tests {
     }
 
     #[test]
+    fn test_saved_state_held_entries_and_missed_summaries_roundtrip() {
+        // Held startup entries (from a fresh start still inside the grace
+        // window) and undelivered missed summaries survive the execv with
+        // their hold state intact.
+        let state = SavedState {
+            version: STATE_VERSION,
+            sessions: vec![],
+            active_session: None,
+            session_order: vec![],
+            next_session_id: 1,
+            cron_jobs: vec![SavedCronJob {
+                id: "cron-1".to_string(),
+                expression: "30s".to_string(),
+                command: "tick".to_string(),
+                session_id: None,
+                if_busy: tttt_scheduler::BusyPolicy::Drop,
+                startup_hold: true,
+            }],
+            reminders: vec![SavedReminder {
+                id: "reminder-2".to_string(),
+                message: "was due".to_string(),
+                session_id: None,
+                fire_at_unix: 1_760_000_000,
+                startup_hold: Some(tttt_scheduler::StartupHold {
+                    was_due_unix: 1_760_000_000,
+                    lateness_secs: 1800,
+                }),
+            }],
+            missed_summaries: vec![SavedMissedSummary {
+                text: "[missed while down] reminder-9 (x)".to_string(),
+                target: Some("pty-1".to_string()),
+            }],
+            watchers: vec![],
+            scratchpad: HashMap::new(),
+            sidebar_messages: vec![],
+            config: Config::default(),
+            screen_cols: 80,
+            screen_rows: 24,
+            restart_root: false,
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: SavedState = serde_json::from_str(&json).unwrap();
+        assert!(restored.cron_jobs[0].startup_hold);
+        let hold = restored.reminders[0].startup_hold.as_ref().unwrap();
+        assert_eq!(hold.was_due_unix, 1_760_000_000);
+        assert_eq!(hold.lateness_secs, 1800);
+        assert_eq!(restored.missed_summaries.len(), 1);
+        assert_eq!(restored.missed_summaries[0].target, Some("pty-1".to_string()));
+    }
+
+    #[test]
     fn test_saved_state_file_roundtrip() {
         let state = SavedState {
             version: STATE_VERSION,
@@ -416,6 +499,7 @@ mod tests {
             next_session_id: 1,
             cron_jobs: vec![],
             reminders: vec![],
+            missed_summaries: vec![],
             watchers: vec![],
             scratchpad: HashMap::new(),
             sidebar_messages: vec![],

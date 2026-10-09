@@ -63,8 +63,10 @@ All of this happened in a single 3-hour session where 16 features were implement
 - **Scheduler** — Cron jobs and one-shot reminders with `tttt_cron_create` / `tttt_reminder_set`
 - **`--state-file PATH`** — Opt-in persistence for cron jobs and reminders across full restarts. Every
   change to the set is written atomically to `PATH` (write `PATH.tmp`, fsync, rename, fsync directory);
-  on the next start the jobs are recreated with the same ids. Reminders due while tttt was down fire
-  once after the agent has been output-idle for 10 s (at most 90 s after start), prefixed with the
+  on the next start the jobs are recreated with the same ids. Reminders due while tttt was down and
+  overdue crons are visible right away in `tttt_reminder_list` / `tttt_cron_list` with their original
+  ids (held: they do not fire and can be cancelled/deleted) and fire after the agent has been
+  output-idle for 10 s (at most 90 s after start); late reminders are prefixed with the
   lateness and original due time, e.g. `[late 13h02m, was due 2026-10-09 19:57] `. Reminders later than
   `--late-reminder-max SECS` (default 3600) are not fired: they are reported in a single
   `[missed while down] ...` inject. Overdue crons fire exactly once (no catch-up storm) and then

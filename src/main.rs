@@ -470,6 +470,10 @@ fn run_restored(restore_file: &str) {
     // Restore reminders (previously ephemeral and lost)
     app.restore_reminders(&state.reminders);
 
+    // Restore "[missed while down]" summaries that were still waiting when
+    // the reload happened; the grace rule releases them after the reload.
+    app.restore_missed_summaries(&state.missed_summaries);
+
     // Persisted scheduler state (--state-file): take the flock. After a
     // reload the SavedState WINS and the state file is NOT read; it is
     // rewritten from the restored set on the first event-loop pass.

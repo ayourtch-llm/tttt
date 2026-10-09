@@ -248,6 +248,7 @@ mod tests {
             message: message.into(),
             session_id: Some("target".into()),
             fire_at: None,
+            startup_hold: None,
         })
     }
 
@@ -260,6 +261,7 @@ mod tests {
             if_busy: BusyPolicy::Wait,
             interval: None,
             next_fire: None,
+            startup_hold: false,
         })
     }
 

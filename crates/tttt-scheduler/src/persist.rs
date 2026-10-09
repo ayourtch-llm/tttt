@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 use crate::error::Result;
-use crate::{BusyPolicy, CronJob, Reminder, Scheduler};
+use crate::{BusyPolicy, CronJob, Reminder, Scheduler, StartupHold};
 
 /// Current state-file format version.
 pub const STATE_VERSION: u32 = 1;
@@ -25,8 +25,17 @@ pub struct PersistedReminder {
     /// being delivered into an unrelated program.
     #[serde(default)]
     pub session_command: Option<String>,
-    /// Unix epoch seconds at which the reminder should fire.
+    /// Unix epoch seconds at which the reminder should fire. For an entry
+    /// restored while due (see `startup_hold`) this is the ORIGINAL due time,
+    /// so a crash before delivery re-classifies it identically.
     pub fire_at_unix: u64,
+    /// Startup-grace hold marker, present when the snapshot was taken while
+    /// the entry was held (came due while tttt was down, delivery pending).
+    /// Loading ignores the marker for classification (times decide) but
+    /// reuses `lateness_secs` so the "[late ..., was due ...]" prefix stays
+    /// stable across crashes.
+    #[serde(default)]
+    pub startup_hold: Option<StartupHold>,
 }
 
 /// A persisted recurring cron job.
@@ -59,8 +68,9 @@ pub struct PersistedState {
 }
 
 /// A reminder that became due while tttt was down but within the
-/// `--late-reminder-max` window: it fires once after startup, prefixed with
-/// the lateness and the original due time.
+/// `--late-reminder-max` window: it is held in the scheduler (visible,
+/// cancellable) until the startup grace releases it, then fires once with
+/// the "[late ..., was due ...]" prefix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LateReminder {
     pub reminder: Reminder,
@@ -89,13 +99,18 @@ pub struct LoadOutcome {
     pub future_reminders: Vec<String>,
     /// Crons re-added to the scheduler with a future next_fire.
     pub future_crons: Vec<String>,
-    /// Reminders due while down (within the lateness window); NOT added to the
-    /// scheduler — the caller fires them once after the startup grace period.
+    /// Reminders due while down (within the lateness window). Each is ALSO
+    /// inserted into the scheduler as a HELD entry with its original id —
+    /// visible in reminder_list and cancellable — but not fired by `tick()`;
+    /// the caller delivers it once (with the "[late ..., was due ...]"
+    /// prefix) after the startup grace period.
     pub late: Vec<LateReminder>,
     /// Reminders beyond the lateness window; reported, never auto-fired.
     pub missed: Vec<MissedReminder>,
-    /// Crons whose next_fire passed while down, exactly as persisted; NOT
-    /// added to the scheduler — the caller fires each once after the startup
+    /// Crons whose next_fire passed while down, exactly as persisted. Each is
+    /// ALSO inserted into the scheduler as a HELD entry with its original id —
+    /// visible in list_cron and deletable (a delete cancels the held fire) —
+    /// but not fired by `tick()`; the caller fires each once after the startup
     /// grace period and then re-arms it on its normal interval.
     pub overdue_crons: Vec<PersistedCron>,
     /// Crons skipped because their expression no longer parses.
@@ -121,12 +136,20 @@ impl Scheduler {
         let mut reminders: Vec<PersistedReminder> = Vec::new();
         for (_key, rs) in &self.reminders {
             for r in rs {
+                // A held (late) entry keeps its ORIGINAL due time so a crash
+                // before delivery re-classifies it the same way on the next
+                // start; ordinary entries use their (future) fire time.
+                let fire_at_unix = match &r.startup_hold {
+                    Some(hold) => hold.was_due_unix,
+                    None => to_unix(r.fire_at),
+                };
                 reminders.push(PersistedReminder {
                     id: r.id.clone(),
                     message: r.message.clone(),
                     session_id: r.session_id.clone(),
                     session_command: None,
-                    fire_at_unix: to_unix(r.fire_at),
+                    fire_at_unix,
+                    startup_hold: r.startup_hold.clone(),
                 });
             }
         }
@@ -157,11 +180,15 @@ impl Scheduler {
     /// - Every entry keeps its original id; the internal id counters are moved
     ///   above all loaded ids so newly created entries never collide.
     /// - Future reminders/crons are re-added directly.
-    /// - Reminders due while down are classified as late (fires once after
-    ///   startup, with a "[late ...]" prefix) or missed (beyond
-    ///   `late_max_secs`; only reported).
+    /// - Reminders due while down are classified as late (within
+    ///   `late_max_secs`) or missed (beyond it; only reported). LATE ones are
+    ///   inserted into the scheduler immediately, HELD: visible in
+    ///   list_reminders and cancellable, but not fired by `tick()` until the
+    ///   app releases them after the startup grace period.
     /// - Crons whose next_fire passed are returned once each (no catch-up
-    ///   storm) and re-armed by the caller on their normal interval.
+    ///   storm) AND inserted into the scheduler HELD with their original id:
+    ///   visible in list_cron and deletable; on release the app fires each
+    ///   once through the normal path and re-arms it on its normal interval.
     ///
     /// Session-command mismatch checking needs the live session list and is
     /// the caller's responsibility.
@@ -178,7 +205,11 @@ impl Scheduler {
             if let Some(n) = trailing_number(&saved.id) {
                 max_reminder = max_reminder.max(n + 1);
             }
-            let lateness = now_unix.saturating_sub(saved.fire_at_unix);
+            let lateness = saved
+                .startup_hold
+                .as_ref()
+                .map(|h| h.lateness_secs)
+                .unwrap_or_else(|| now_unix.saturating_sub(saved.fire_at_unix));
             if saved.fire_at_unix > now_unix {
                 let fire_at = Instant::now() + std::time::Duration::from_secs(saved.fire_at_unix - now_unix);
                 self.add_reminder_with_id(
@@ -186,15 +217,35 @@ impl Scheduler {
                     saved.message.clone(),
                     saved.session_id.clone(),
                     fire_at,
+                    None,
                 );
                 outcome.future_reminders.push(saved.id.clone());
             } else if lateness <= late_max_secs {
+                // Late: insert into the scheduler HELD with the original id so
+                // reminder_list shows it and reminder_cancel can remove it
+                // during the startup grace window; the app fires it once (with
+                // the "[late ..., was due ...]" prefix) when the grace passes.
+                let hold = StartupHold {
+                    was_due_unix: saved.fire_at_unix,
+                    lateness_secs: lateness,
+                };
+                self.add_reminder_with_id(
+                    saved.id.clone(),
+                    saved.message.clone(),
+                    saved.session_id.clone(),
+                    Instant::now(),
+                    Some(hold),
+                );
                 outcome.late.push(LateReminder {
                     reminder: Reminder {
                         id: saved.id.clone(),
                         message: saved.message.clone(),
                         session_id: saved.session_id.clone(),
                         fire_at: Some(Instant::now()),
+                        startup_hold: Some(StartupHold {
+                            was_due_unix: saved.fire_at_unix,
+                            lateness_secs: lateness,
+                        }),
                     },
                     session_command: saved.session_command.clone(),
                     lateness_secs: lateness,
@@ -230,16 +281,32 @@ impl Scheduler {
                     if_busy: saved.if_busy,
                     interval: Some(interval),
                     next_fire: Some(next_fire),
+                    startup_hold: false,
                 };
                 self.cron_jobs.insert(job.id.clone(), job);
                 self.mutation_count += 1;
                 outcome.future_crons.push(saved.id.clone());
             } else {
-                // Overdue: report exactly one fire regardless of how many
-                // intervals passed while down. The caller fires it once after
-                // the grace period, then re-arms it on its normal interval.
-                // Kept as persisted (next_fire in the past) so a crash before
-                // delivery re-classifies it the same way on the next start.
+                // Overdue: exactly one fire regardless of how many intervals
+                // passed while down. Insert it into the scheduler now, HELD,
+                // with its original id so cron_list shows it and cron_delete
+                // can remove it during the startup grace window (a delete
+                // cancels the held fire). next_fire = now keeps the snapshot
+                // classifying it as overdue after a crash before delivery.
+                // On release the app fires it once through the normal path,
+                // then re-arms it on its normal interval.
+                let job = CronJob {
+                    id: saved.id.clone(),
+                    expression: saved.expression.clone(),
+                    command: saved.command.clone(),
+                    session_id: saved.session_id.clone(),
+                    if_busy: saved.if_busy,
+                    interval: Some(interval),
+                    next_fire: Some(Instant::now()),
+                    startup_hold: true,
+                };
+                self.cron_jobs.insert(job.id.clone(), job);
+                self.mutation_count += 1;
                 outcome.overdue_crons.push(saved.clone());
             }
         }
@@ -250,13 +317,17 @@ impl Scheduler {
     }
 
     /// Add a reminder preserving an explicit id (used when restoring). The id
-    /// counter is moved above the given id.
+    /// counter is moved above the given id. `startup_hold` marks a reminder
+    /// that came due while tttt was down: it stays visible and cancellable
+    /// but is not fired by `tick()` until the app releases it.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_reminder_with_id(
         &mut self,
         id: String,
         message: String,
         session_id: Option<String>,
         fire_at: Instant,
+        startup_hold: Option<StartupHold>,
     ) -> String {
         if let Some(n) = trailing_number(&id) {
             self.next_reminder_id = self.next_reminder_id.max(n + 1);
@@ -267,6 +338,7 @@ impl Scheduler {
             message,
             session_id,
             fire_at: Some(fire_at),
+            startup_hold,
         };
         self.reminders.entry(key).or_default().push(reminder);
         self.mutation_count += 1;
@@ -296,6 +368,7 @@ impl Scheduler {
             if_busy,
             interval: Some(interval),
             next_fire: Some(next_fire),
+            startup_hold: false,
         };
         self.cron_jobs.insert(id.clone(), job);
         self.mutation_count += 1;
@@ -304,7 +377,9 @@ impl Scheduler {
 
     /// Re-arm an overdue cron after its single catch-up fire: parse its
     /// interval, set next_fire to `now + interval`, and insert it with its
-    /// original id. The id counter is moved above the given id.
+    /// original id (replacing the held entry; the startup hold is cleared so
+    /// it fires on its normal interval from now on). The id counter is moved
+    /// above the given id.
     pub fn arm_cron(&mut self, job: CronJob, now: Instant) -> Result<String> {
         let interval = parse_interval(job.expression.trim())?;
         if interval.is_zero() {
@@ -317,6 +392,7 @@ impl Scheduler {
         let mut job = job;
         job.interval = Some(interval);
         job.next_fire = Some(now + interval);
+        job.startup_hold = false;
         self.cron_jobs.insert(id.clone(), job);
         self.mutation_count += 1;
         Ok(id)
@@ -367,6 +443,36 @@ pub(crate) fn trailing_number(id: &str) -> Option<u64> {
 
 // parse_interval is defined in lib.rs; re-use it here.
 use crate::parse_interval;
+
+/// "[late 13h02m, was due 2026-10-09 19:57] " — the prefix tells the reader
+/// both how late the fire is AND when it was originally due, so a stale
+/// action is recognisable at a glance. Used when a held late reminder is
+/// delivered AND by reminder_list, which shows held entries with the prefix.
+pub fn late_prefix(lateness_secs: u64, was_due_unix: u64) -> String {
+    format!(
+        "[late {}, was due {}] ",
+        format_lateness(lateness_secs),
+        format_due_unix(was_due_unix)
+    )
+}
+
+pub fn format_lateness(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+pub fn format_due_unix(unix: u64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(unix as i64, 0).single() {
+        Some(t) => t.format("%Y-%m-%d %H:%M").to_string(),
+        None => format!("{unix}"),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -440,6 +546,7 @@ mod tests {
                 session_id: Some("pty-1".into()),
                 session_command: Some("claude".into()),
                 fire_at_unix: now_unix + 120,
+                startup_hold: None,
             }],
             crons: vec![PersistedCron {
                 id: "cron-1".into(),
@@ -486,6 +593,7 @@ mod tests {
                 session_id: None,
                 session_command: None,
                 fire_at_unix: now_unix + 100,
+                startup_hold: None,
             }],
             crons: vec![PersistedCron {
                 id: "cron-9".into(),
@@ -524,6 +632,7 @@ mod tests {
                     session_id: None,
                     session_command: None,
                     fire_at_unix: now_unix + 50,
+                    startup_hold: None,
                 },
                 PersistedReminder {
                     id: "reminder-2".into(),
@@ -531,6 +640,7 @@ mod tests {
                     session_id: None,
                     session_command: None,
                     fire_at_unix: now_unix - 30,
+                    startup_hold: None,
                 },
                 PersistedReminder {
                     id: "reminder-3".into(),
@@ -538,6 +648,7 @@ mod tests {
                     session_id: None,
                     session_command: None,
                     fire_at_unix: now_unix - 100_000,
+                    startup_hold: None,
                 },
             ],
             crons: vec![],
@@ -553,9 +664,13 @@ mod tests {
         assert_eq!(outcome.missed.len(), 1);
         assert_eq!(outcome.missed[0].id, "reminder-3");
         assert_eq!(outcome.missed[0].message, "way too late");
-        // Late and missed reminders are NOT in the scheduler (the caller owns
-        // their one-shot delivery).
-        assert_eq!(sched.reminder_count(), 1);
+        // The late reminder IS in the scheduler as a held entry (visible,
+        // cancellable, not fired by tick); the missed one is not.
+        assert_eq!(sched.reminder_count(), 2);
+        let listed = sched.list_reminders(Instant::now());
+        let (held, _) = listed.iter().find(|(r, _)| r.id == "reminder-2").unwrap();
+        assert!(held.startup_hold.is_some());
+        assert!(listed.iter().all(|(r, _)| r.id != "reminder-3"));
     }
 
     #[test]
@@ -586,25 +701,24 @@ mod tests {
         assert_eq!(saved.id, "cron-1");
         assert_eq!(saved.expression, "10s");
         assert_eq!(saved.next_fire_unix, now_unix - 3600);
-        // Not auto-scheduled: delivery is the caller's job.
-        assert_eq!(sched.cron_count(), 0);
+        // Inserted as a held entry: visible in list_cron, but the single
+        // catch-up fire waits for the startup grace to release it.
+        assert_eq!(sched.cron_count(), 1);
+        assert!(sched.list_cron()[0].startup_hold);
+        let e0 = Instant::now();
+        assert!(sched.tick(e0 + Duration::from_secs(1)).is_empty());
+        assert!(sched.tick(e0 + Duration::from_secs(60)).is_empty());
 
-        // After the caller fires it once and re-arms it, it continues on its
-        // normal interval without a catch-up storm.
+        // Release: the caller fires it once (from the pending item) and
+        // re-arms it; the cron then continues on its normal interval without
+        // a catch-up storm.
+        let job = sched.list_cron()[0].clone();
+        assert!(matches!(&job, j if j.id == "cron-1" && j.startup_hold));
         let e = Instant::now();
-        let job = CronJob {
-            id: saved.id.clone(),
-            expression: saved.expression.clone(),
-            command: saved.command.clone(),
-            session_id: saved.session_id.clone(),
-            if_busy: saved.if_busy,
-            interval: None,
-            next_fire: None,
-        };
         sched.arm_cron(job, e).unwrap();
+        assert!(!sched.list_cron()[0].startup_hold, "hold cleared on re-arm");
         // Arming schedules the NEXT fire one interval out; the single
-        // catch-up fire itself is delivered by the caller from the pending
-        // item, not by tick.
+        // catch-up fire itself is delivered by the caller, not by tick.
         assert!(sched.tick(e + Duration::from_secs(1)).is_empty());
         let events = sched.tick(e + Duration::from_secs(10));
         assert_eq!(events.len(), 1);
@@ -645,6 +759,234 @@ mod tests {
         );
     }
 
+    // --- FIX1: pending startup items are visible and cancellable in the
+    // scheduler during the startup grace window ---
+
+    #[test]
+    fn overdue_cron_is_visible_with_original_id_and_held_during_grace() {
+        let now_unix = epoch_now_unix();
+        let state = PersistedState {
+            version: STATE_VERSION,
+            next_reminder_id: 1,
+            next_cron_id: 2,
+            reminders: vec![],
+            crons: vec![PersistedCron {
+                id: "cron-1".into(),
+                expression: "10s".into(),
+                command: "ping".into(),
+                session_id: Some("pty-1".into()),
+                session_command: Some("claude".into()),
+                if_busy: BusyPolicy::Wait,
+                next_fire_unix: now_unix - 120, // overdue: held during the grace window
+            }],
+        };
+        let mut sched = Scheduler::new();
+        let outcome = sched.load_persisted(&state, 3600);
+        assert_eq!(outcome.overdue_crons.len(), 1);
+
+        // cron_list during the grace window shows the overdue cron with its
+        // original id, so an agent that checks (ours do: "verify crons, do
+        // NOT recreate blindly") sees it and does NOT create a duplicate.
+        assert_eq!(sched.cron_count(), 1);
+        let listed = sched.list_cron()[0];
+        assert_eq!(listed.id, "cron-1");
+        assert_eq!(listed.expression, "10s");
+        assert_eq!(listed.command, "ping");
+        assert_eq!(listed.session_id, Some("pty-1".into()));
+        assert_eq!(listed.if_busy, BusyPolicy::Wait);
+
+        // ...but the scheduler must not fire it before the grace releases it.
+        let e = Instant::now();
+        assert!(sched.tick(e + Duration::from_secs(1)).is_empty());
+        assert!(sched.tick(e + Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn overdue_cron_delete_during_grace_cancels_the_held_fire() {
+        let now_unix = epoch_now_unix();
+        let state = PersistedState {
+            version: STATE_VERSION,
+            next_reminder_id: 1,
+            next_cron_id: 2,
+            reminders: vec![],
+            crons: vec![PersistedCron {
+                id: "cron-1".into(),
+                expression: "10s".into(),
+                command: "ping".into(),
+                session_id: None,
+                session_command: None,
+                if_busy: BusyPolicy::Drop,
+                next_fire_unix: now_unix - 120,
+            }],
+        };
+        let mut sched = Scheduler::new();
+        let _ = sched.load_persisted(&state, 3600);
+
+        // cron_delete during the window removes the held entry: it must
+        // never fire, not even once when the grace would have released it.
+        assert!(sched.remove_cron("cron-1").is_ok());
+        assert_eq!(sched.cron_count(), 0);
+        let e = Instant::now();
+        assert!(sched.tick(e + Duration::from_secs(1)).is_empty());
+        assert!(sched.tick(e + Duration::from_secs(120)).is_empty());
+    }
+
+    #[test]
+    fn late_reminder_is_visible_with_original_id_and_held_during_grace() {
+        let now_unix = epoch_now_unix();
+        let state = PersistedState {
+            version: STATE_VERSION,
+            next_reminder_id: 2,
+            next_cron_id: 1,
+            reminders: vec![PersistedReminder {
+                id: "reminder-1".into(),
+                message: "launch the GPU job".into(),
+                session_id: Some("pty-1".into()),
+                session_command: Some("claude".into()),
+                fire_at_unix: now_unix - 1800, // late but within the max
+                startup_hold: None,
+            }],
+            crons: vec![],
+        };
+        let mut sched = Scheduler::new();
+        let outcome = sched.load_persisted(&state, 3600);
+        assert_eq!(outcome.late.len(), 1);
+
+        // reminder_list during the grace window shows the late reminder with
+        // its original id and message, so it is visible and cancellable.
+        assert_eq!(sched.reminder_count(), 1);
+        let listed = sched.list_reminders(Instant::now());
+        let (r, _) = listed.iter().find(|(r, _)| r.id == "reminder-1").expect("visible");
+        assert_eq!(r.message, "launch the GPU job");
+        assert_eq!(r.session_id, Some("pty-1".into()));
+
+        // ...but it must not fire before the startup grace releases it.
+        let e = Instant::now();
+        assert!(sched.tick(e + Duration::from_secs(1)).is_empty());
+        assert!(sched.tick(e + Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn late_reminder_cancel_during_grace_means_it_never_fires() {
+        let now_unix = epoch_now_unix();
+        let state = PersistedState {
+            version: STATE_VERSION,
+            next_reminder_id: 2,
+            next_cron_id: 1,
+            reminders: vec![PersistedReminder {
+                id: "reminder-1".into(),
+                message: "cancellable".into(),
+                session_id: None,
+                session_command: None,
+                fire_at_unix: now_unix - 30,
+                startup_hold: None,
+            }],
+            crons: vec![],
+        };
+        let mut sched = Scheduler::new();
+        let _ = sched.load_persisted(&state, 3600);
+
+        assert!(sched.remove_reminder("reminder-1").is_ok());
+        assert_eq!(sched.reminder_count(), 0);
+        let e = Instant::now();
+        assert!(sched.tick(e + Duration::from_secs(120)).is_empty());
+    }
+
+    #[test]
+    fn snapshot_during_grace_reclassifies_identically_after_a_crash() {
+        // A crash during the grace window must re-classify the held entries
+        // the same way on the next start (see the overdue-cron insert above).
+        let now_unix = epoch_now_unix();
+        let state = PersistedState {
+            version: STATE_VERSION,
+            next_reminder_id: 2,
+            next_cron_id: 2,
+            reminders: vec![PersistedReminder {
+                id: "reminder-1".into(),
+                message: "still wanted".into(),
+                session_id: None,
+                session_command: None,
+                fire_at_unix: now_unix - 30, // late, within max
+                startup_hold: None,
+            }],
+            crons: vec![PersistedCron {
+                id: "cron-1".into(),
+                expression: "1m".into(),
+                command: "tick".into(),
+                session_id: None,
+                session_command: None,
+                if_busy: BusyPolicy::Drop,
+                next_fire_unix: now_unix - 60, // overdue
+            }],
+        };
+        let mut sched = Scheduler::new();
+        let outcome = sched.load_persisted(&state, 3600);
+        assert_eq!(outcome.late.len(), 1);
+        assert_eq!(outcome.overdue_crons.len(), 1);
+
+        // Snapshot while both entries are still held.
+        let snap = sched.to_persisted();
+        assert_eq!(snap.reminders.len(), 1);
+        assert_eq!(
+            snap.reminders[0].fire_at_unix,
+            now_unix - 30,
+            "held reminder keeps its original due time in the snapshot"
+        );
+        assert!(snap.reminders[0].startup_hold.is_some());
+        assert_eq!(snap.crons.len(), 1);
+        assert!(
+            snap.crons[0].next_fire_unix <= epoch_now_unix(),
+            "held overdue cron stays overdue in the snapshot"
+        );
+
+        // The next start after the crash classifies them the same way.
+        let mut sched2 = Scheduler::new();
+        let outcome2 = sched2.load_persisted(&snap, 3600);
+        assert_eq!(outcome2.late.len(), 1);
+        assert_eq!(outcome2.late[0].reminder.id, "reminder-1");
+        assert_eq!(outcome2.late[0].was_due_unix, now_unix - 30);
+        assert_eq!(outcome2.overdue_crons.len(), 1);
+        assert_eq!(outcome2.overdue_crons[0].id, "cron-1");
+        assert_eq!(sched2.reminder_count(), 1);
+        assert_eq!(sched2.cron_count(), 1);
+    }
+
+    #[test]
+    fn next_wake_ignores_held_startup_entries() {
+        let now_unix = epoch_now_unix();
+        let state = PersistedState {
+            version: STATE_VERSION,
+            next_reminder_id: 2,
+            next_cron_id: 2,
+            reminders: vec![PersistedReminder {
+                id: "reminder-1".into(),
+                message: "held".into(),
+                session_id: None,
+                session_command: None,
+                fire_at_unix: now_unix - 30,
+                startup_hold: None,
+            }],
+            crons: vec![PersistedCron {
+                id: "cron-1".into(),
+                expression: "1m".into(),
+                command: "tick".into(),
+                session_id: None,
+                session_command: None,
+                if_busy: BusyPolicy::Drop,
+                next_fire_unix: now_unix - 60,
+            }],
+        };
+        let mut sched = Scheduler::new();
+        let _ = sched.load_persisted(&state, 3600);
+        // Held entries cannot fire on their own; counting them as wakes would
+        // busy-loop the event loop for the whole grace window.
+        assert!(sched.next_wake().is_none());
+        // An ordinary entry still drives the wake.
+        let e = Instant::now();
+        sched.add_reminder("live".into(), None, e + Duration::from_secs(10));
+        assert!(sched.next_wake().is_some());
+    }
+
     #[test]
     fn add_with_id_bumps_counters_for_restores() {
         let mut sched = Scheduler::new();
@@ -654,6 +996,7 @@ mod tests {
             "restored".into(),
             Some("pty-1".into()),
             e + Duration::from_secs(30),
+            None,
         );
         assert_eq!(sched.reminder_count(), 1);
         assert_eq!(
