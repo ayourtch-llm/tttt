@@ -2,7 +2,7 @@
 
 ## Motivation
 
-When developing or upgrading tttt, the process currently must be restarted, which kills all child PTY sessions and loses in-memory state (scheduler jobs, notification watchers, screen buffers). For a tool designed to manage long-running agent sessions, this is disruptive.
+When developing or upgrading tttt, the process currently must be restarted, which kills all child PTY sessions and loses in-memory state (scheduler jobs, notification watchers, screen buffers). For a tool designed to manage long-running agent sessions, this is disruptive. (Update 2026-10-09: a full restart no longer loses cron jobs and reminders when tttt runs with `--state-file PATH` — see README; reloads never did.)
 
 The goal is to allow tttt to **replace its own binary in-place** while keeping all child processes alive and the terminal session uninterrupted.
 
@@ -113,8 +113,10 @@ struct SavedSession {
 #[derive(Serialize, Deserialize)]
 struct SavedScheduler {
     cron_jobs: Vec<SavedCronJob>,
-    // Reminders are not saved — they are ephemeral by nature.
-    // If a reminder was about to fire, it's lost. This is acceptable.
+    // Historical note: this plan shipped with reminders deliberately not
+    // saved ("ephemeral by nature"). Since the --state-file persistence lane
+    // (2026-10-09) reminders ARE saved in SavedState (wall-clock fire times)
+    // and survive reloads; see src/reload.rs SavedReminder.
 }
 
 #[derive(Serialize, Deserialize)]
