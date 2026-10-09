@@ -25,6 +25,7 @@ use tttt_log::{Direction as LogDirection, LogEvent, LogSink, MultiLogger, Shared
 use tttt_mcp::notification::NotificationRegistry;
 use tttt_mcp::{SharedNotificationRegistry, SharedScheduler, SharedScratchpad, SharedSidebarMessages};
 use tttt_mcp::SharedContextRefreshQueue;
+use tttt_mcp::{SharedStartupDoneSignal, StartupDoneSignal};
 use tttt_pty::{AnyPty, PtySession, RealPty, SessionManager, SessionStatus};
 use tttt_scheduler::{Scheduler, SchedulerEvent};
 use std::os::unix::net::UnixListener;
@@ -712,6 +713,10 @@ pub struct App {
     /// grace release of held items for the root session then waits for the
     /// STARTUP text to be typed. `None` falls back to the plain grace rule.
     startup_inject: Option<StartupInjectState>,
+    /// FIX1c: the shared `tttt_startup_done` signal, written by the MCP tool
+    /// handler and consumed by the event loop. Held startup items for the
+    /// root session are released once the agent has called the tool.
+    startup_done_signal: SharedStartupDoneSignal,
     /// Async status/errors posted by the web server thread; drained into
     /// the root terminal by the main loop.
     web_status: Option<crate::web::WebStatus>,
@@ -733,6 +738,10 @@ enum StartupInjectStatus {
     Armed,
     /// The STARTUP text was typed into the target session at this instant.
     Delivered(Instant),
+    /// FIX1c: the agent called `tttt_startup_done` at this instant; held
+    /// startup items for the root session are released at the next
+    /// scheduler pass. Terminal: later calls change nothing (idempotent).
+    Done(Instant),
     /// Delivery can never happen (the send failed or the injection queue
     /// dropped the text): held items fall back to today's grace rule.
     Failed,
@@ -744,6 +753,10 @@ struct StartupInjectState {
     /// The exact text typed, to recognise the delivery in the injection drain.
     instruction: String,
     status: StartupInjectStatus,
+    /// When the STARTUP text was actually typed into `target`; kept when the
+    /// status moves on to `Done`, so the 1800 s fallback still counts from
+    /// the typing.
+    delivered_at: Option<Instant>,
 }
 
 /// State for the modal shown when enabling the web server via the hotkey.
@@ -887,6 +900,7 @@ impl App {
             persist: None,
             pending_startup: Vec::new(),
             startup_inject: None,
+            startup_done_signal: Arc::new(Mutex::new(StartupDoneSignal::default())),
             web_status: None,
             web_url: None,
             web_handle: None,
@@ -1426,7 +1440,7 @@ impl App {
             return;
         }
         let instruction = format!(
-            "STARTUP: Please read {} and follow the instructions in it.\n",
+            "STARTUP: Please read {} and follow the instructions in it. When you have finished them, call the tttt_startup_done tool.\n",
             path.display()
         );
         // "? for shortcuts" is replaced by the bypass-permissions warning when
@@ -1441,12 +1455,16 @@ impl App {
         ) {
             Ok(_) => {
                 // FIX1b: remember the handoff so the grace release of held
-                // items for this session waits for the inject to be typed.
+                // items for this session waits for the inject to be typed;
+                // FIX1c: also for the agent's explicit tttt_startup_done
+                // signal, which the MCP tool writes into this shared signal.
                 self.startup_inject = Some(StartupInjectState {
                     target: root_session_id.to_string(),
                     instruction,
                     status: StartupInjectStatus::Armed,
+                    delivered_at: None,
                 });
+                self.startup_done_signal.lock().unwrap().inject_configured = true;
             }
             Err(e) => {
                 eprintln!("Warning: failed to set up startup inject watcher: {}", e);
@@ -1480,10 +1498,12 @@ impl App {
                 && target == state.target
                 && text == state.instruction
             {
-                state.status = StartupInjectStatus::Delivered(Instant::now());
+                let now = Instant::now();
+                state.delivered_at = Some(now);
+                state.status = StartupInjectStatus::Delivered(now);
                 let _ = self.logger.log_event(&LogEvent::new(
                     target.to_string(), LogDirection::Meta,
-                    b"[STARTUP] handoff inject delivered; held startup items wait for the session to settle".to_vec(),
+                    b"[STARTUP] handoff inject delivered; held startup items wait for tttt_startup_done".to_vec(),
                 ));
             }
         }
@@ -1505,12 +1525,17 @@ impl App {
 
     /// The STARTUP-inject gate for the grace release, or `None` when today's
     /// rule applies: inject-file not configured, the file was missing, the
-    /// watcher failed, or the delivery failed.
+    /// watcher failed, or the delivery failed. FIX1c: the gate also carries
+    /// the `tttt_startup_done` signal, which releases the held items
+    /// immediately (the 10 s-idle-after-typing rule is gone).
     fn startup_inject_gate(&self) -> Option<schedule_persist::StartupInjectGate> {
         let state = self.startup_inject.as_ref()?;
-        let delivered_at = match state.status {
-            StartupInjectStatus::Delivered(at) => Some(at),
-            StartupInjectStatus::Armed => None,
+        let (delivered_at, done_at) = match state.status {
+            StartupInjectStatus::Delivered(at) => (Some(at), None),
+            StartupInjectStatus::Armed => (None, None),
+            // The typing instant stays in the struct, so the 1800 s fallback
+            // still counts from the delivery even after the signal arrived.
+            StartupInjectStatus::Done(done) => (state.delivered_at, Some(done)),
             StartupInjectStatus::Failed => return None,
         };
         let fallback_session = {
@@ -1521,7 +1546,27 @@ impl App {
             root_session: state.target.clone(),
             fallback_session,
             delivered_at,
+            done_at,
         })
+    }
+
+    /// FIX1c: consume the shared `tttt_startup_done` signal written by the
+    /// MCP tool. When the agent has called the tool (and the STARTUP inject
+    /// was actually typed, so the gate is live), record
+    /// `StartupInjectStatus::Done` and release the held items at the next
+    /// scheduler pass. Idempotent: `Done` is terminal, and a signal that
+    /// arrives before the typing simply stays recorded until it can apply.
+    fn drain_startup_done_signal(&mut self) {
+        let called_at = self.startup_done_signal.lock().unwrap().called_at;
+        let Some(called_at) = called_at else { return };
+        let Some(state) = self.startup_inject.as_mut() else { return };
+        if matches!(state.status, StartupInjectStatus::Delivered(_)) {
+            state.status = StartupInjectStatus::Done(called_at);
+            let _ = self.logger.log_event(&LogEvent::new(
+                state.target.clone(), LogDirection::Meta,
+                b"[STARTUP] startup-done signal received; releasing held startup items".to_vec(),
+            ));
+        }
     }
 
     /// Remove a session ID from the session order list.
@@ -2143,6 +2188,9 @@ impl App {
             let events = self.scheduler.lock().unwrap().tick(std::time::Instant::now());
             for event in events { self.handle_scheduler_event(event); }
             self.drain_deferred_scheduler_events();
+            // FIX1c: consume the tttt_startup_done signal first, so a call
+            // releases the held items at this very pass.
+            self.drain_startup_done_signal();
             self.drain_pending_startup();
             self.maybe_write_state_file();
             self.drain_context_refresh_requests();
@@ -3366,9 +3414,10 @@ impl App {
     ///
     /// FIX1b: when `--inject-file` is configured and its watcher armed, held
     /// items for the root session are additionally gated on the STARTUP
-    /// inject being typed there first; the cap then counts from that
-    /// delivery. Missing file, failed delivery, other sessions and no-flag
-    /// setups keep the plain rule above.
+    /// inject being typed there first, and (FIX1c) on the agent calling
+    /// `tttt_startup_done`; if the signal never comes they are released by
+    /// the 1800 s-after-typing fallback. Missing file, failed delivery,
+    /// other sessions and no-flag setups keep the plain rule above.
     fn drain_pending_startup(&mut self) {
         let now = Instant::now();
         let started = self.server_start_time;
@@ -3555,6 +3604,7 @@ impl App {
                         let sidebar_dirty = self.sidebar_dirty.clone();
                         let tui_state = self.tui_state.clone();
                         let context_refresh_queue = self.context_refresh_queue.clone();
+                        let startup_done_signal = self.startup_done_signal.clone();
                         let tui_tools_enabled = self.config.tui_tools;
                         let screen_cols = self.screen_cols;
                         let screen_rows = self.screen_rows;
@@ -3564,7 +3614,7 @@ impl App {
                         let sqlite_logger = self.sqlite_logger.clone();
                         std::thread::spawn(move || {
                             use tttt_mcp::proxy::handle_proxy_client;
-                            use tttt_mcp::{PtyToolHandler, ReplayToolHandler, SchedulerToolHandler, NotificationToolHandler, ScratchpadToolHandler, SidebarMessageToolHandler, TuiToolHandler, CompositeToolHandler, ContextRefreshToolHandler};
+                            use tttt_mcp::{PtyToolHandler, ReplayToolHandler, SchedulerToolHandler, NotificationToolHandler, ScratchpadToolHandler, SidebarMessageToolHandler, TuiToolHandler, CompositeToolHandler, ContextRefreshToolHandler, StartupDoneToolHandler};
 
                             // Set the stream to blocking mode for the handler
                             let _ = stream.set_nonblocking(false);
@@ -3573,6 +3623,10 @@ impl App {
                                 context_refresh_queue,
                                 work_dir.clone(),
                             );
+                            // FIX1c: the tttt_startup_done tool — routes to
+                            // the app through the shared signal, like the
+                            // other app-side tools.
+                            let startup_done_handler = StartupDoneToolHandler::new(startup_done_signal);
                             let pty_handler = PtyToolHandler::new(sessions.clone(), work_dir)
                                 .with_default_dims(pty_cols, pty_rows)
                                 .with_sqlite_logger(sqlite_logger);
@@ -3586,6 +3640,7 @@ impl App {
                             composite.add_handler(Box::new(scheduler_handler));
                             composite.add_handler(Box::new(notif_handler));
                             composite.add_handler(Box::new(context_refresh_handler));
+                            composite.add_handler(Box::new(startup_done_handler));
                             composite.add_handler(Box::new(scratchpad_handler));
                             composite.add_handler(Box::new(sidebar_handler));
                             composite.add_handler(Box::new(replay_handler));
@@ -4080,6 +4135,7 @@ mod tests {
             persist: None,
             pending_startup: Vec::new(),
             startup_inject: None,
+            startup_done_signal: Arc::new(Mutex::new(StartupDoneSignal::default())),
             web_status: None,
             web_url: None,
             web_handle: None,
@@ -4440,7 +4496,7 @@ mod tests {
     }
 
     #[test]
-    fn held_startup_items_release_after_startup_inject_typed_and_cap_from_delivery() {
+    fn held_startup_items_wait_for_the_startup_done_signal_after_typing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let mut app = viewer_test_app();
@@ -4457,13 +4513,34 @@ mod tests {
             assert_eq!(s.reminder_count(), 1);
         }
 
-        // The watcher fired and the STARTUP text was actually typed 91 s ago
-        // (what the injection drain records): the grace cap now counts from
-        // the delivery, so the items are released through the normal paths.
+        // The watcher fired and the STARTUP text was actually typed 91 s ago.
+        // Typing is not processing (FIX1c): with the agent possibly still
+        // reading its handoff, the held items must NOT be released — the
+        // 10 s-idle rule and the 90 s-from-delivery cap are gone for the
+        // gated case; only the explicit tttt_startup_done signal (or the
+        // 1800 s fallback) releases them.
         let state = app.startup_inject.as_mut().unwrap();
-        state.status = StartupInjectStatus::Delivered(
-            Instant::now() - std::time::Duration::from_secs(91),
-        );
+        let typed_at = Instant::now() - std::time::Duration::from_secs(91);
+        state.delivered_at = Some(typed_at);
+        state.status = StartupInjectStatus::Delivered(typed_at);
+        app.drain_pending_startup();
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            assert!(s.list_cron()[0].startup_hold, "typing + idle no longer releases");
+            assert_eq!(s.reminder_count(), 1, "typing + idle no longer releases");
+            assert!(s.tick(Instant::now() + std::time::Duration::from_secs(120)).is_empty());
+        }
+        assert!(app.pending_injection_queue.is_empty(), "nothing delivered");
+
+        // The agent calls tttt_startup_done (via the MCP tool -> the shared
+        // signal -> the event loop drain): the held items are released at
+        // the next scheduler pass, through the normal delivery paths.
+        app.startup_done_signal.lock().unwrap().called_at = Some(Instant::now());
+        app.drain_startup_done_signal();
+        assert!(matches!(
+            app.startup_inject.as_ref().unwrap().status,
+            StartupInjectStatus::Done(_)
+        ));
         app.drain_pending_startup();
         let next_fire = {
             let mut s = app.scheduler.lock().unwrap();
@@ -4475,6 +4552,7 @@ mod tests {
             nf
         };
         // Released once: a second drain changes nothing.
+        app.drain_startup_done_signal();
         app.drain_pending_startup();
         {
             let mut s = app.scheduler.lock().unwrap();
@@ -4485,6 +4563,110 @@ mod tests {
             assert!(s.tick(now + std::time::Duration::from_secs(15)).is_empty());
             assert_eq!(s.tick(now + std::time::Duration::from_secs(25)).len(), 1);
         }
+    }
+
+    #[test]
+    fn startup_done_signal_before_the_typing_takes_effect_after_it() {
+        // The signal is a level, not a one-shot event: if the agent calls
+        // tttt_startup_done while the STARTUP line has not been typed yet
+        // (eager/wrong agent), the items still only release once the text
+        // has actually been typed — never before the handoff.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        add_live_session(&mut app, "pty-1", "claude");
+        setup_held_startup_items(&mut app, &path, Some("pty-1"));
+        arm_startup_inject(&mut app, &dir);
+
+        // Called while still Armed: nothing released, nothing recorded yet.
+        app.startup_done_signal.lock().unwrap().called_at = Some(Instant::now());
+        app.drain_startup_done_signal();
+        assert!(matches!(
+            app.startup_inject.as_ref().unwrap().status,
+            StartupInjectStatus::Armed
+        ));
+        app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
+        app.drain_pending_startup();
+        {
+            let s = app.scheduler.lock().unwrap();
+            assert!(s.list_cron()[0].startup_hold, "no release before the typing");
+            assert_eq!(s.reminder_count(), 1);
+        }
+
+        // The STARTUP text is typed: the recorded signal now applies and the
+        // items are released at the next pass.
+        let instruction = app.startup_inject.as_ref().unwrap().instruction.clone();
+        app.record_startup_inject_typed("pty-1", &instruction);
+        app.drain_startup_done_signal();
+        app.drain_pending_startup();
+        let mut s = app.scheduler.lock().unwrap();
+        assert_eq!(s.reminder_count(), 0, "released after typing + signal");
+        assert!(!s.list_cron()[0].startup_hold);
+    }
+
+    #[test]
+    fn never_calling_startup_done_releases_at_the_1800s_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut app = viewer_test_app();
+        add_live_session(&mut app, "pty-1", "claude");
+        setup_held_startup_items(&mut app, &path, Some("pty-1"));
+        arm_startup_inject(&mut app, &dir);
+
+        // Typed 1799 s ago, signal never called: still held.
+        let state = app.startup_inject.as_mut().unwrap();
+        state.delivered_at = Some(Instant::now() - std::time::Duration::from_secs(1799));
+        state.status = StartupInjectStatus::Delivered(state.delivered_at.unwrap());
+        app.drain_pending_startup();
+        {
+            let s = app.scheduler.lock().unwrap();
+            assert!(s.list_cron()[0].startup_hold, "held one second before the fallback");
+            assert_eq!(s.reminder_count(), 1);
+        }
+
+        // 1800 s after the typing: released, once, through the normal paths.
+        let state = app.startup_inject.as_mut().unwrap();
+        state.delivered_at = Some(Instant::now() - std::time::Duration::from_secs(1800));
+        state.status = StartupInjectStatus::Delivered(state.delivered_at.unwrap());
+        app.drain_pending_startup();
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            assert_eq!(s.reminder_count(), 0, "released by the 1800 s fallback");
+            assert_eq!(s.cron_count(), 1);
+            assert!(!s.list_cron()[0].startup_hold);
+            assert!(s.list_cron()[0].next_fire.is_some(), "cron re-armed");
+        }
+        // And once released, a second drain changes nothing.
+        app.drain_pending_startup();
+        {
+            let mut s = app.scheduler.lock().unwrap();
+            let now = Instant::now();
+            assert!(s.tick(now).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_startup_line_tells_the_agent_to_call_tttt_startup_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = viewer_test_app();
+        arm_startup_inject(&mut app, &dir);
+        let instruction = app.startup_inject.as_ref().unwrap().instruction.clone();
+        assert!(
+            instruction.starts_with("STARTUP: Please read "),
+            "STARTUP line format: {instruction}"
+        );
+        assert!(
+            instruction.contains("tttt_startup_done"),
+            "the STARTUP line must name the release tool: {instruction}"
+        );
+        // The matcher records the exact text (record_startup_inject_typed
+        // compares against the instruction), so the typed line must still be
+        // recognised as the delivery.
+        app.record_startup_inject_typed("pty-1", &instruction);
+        assert!(matches!(
+            app.startup_inject.as_ref().unwrap().status,
+            StartupInjectStatus::Delivered(_)
+        ));
     }
 
     #[test]

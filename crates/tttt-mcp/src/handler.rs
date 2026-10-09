@@ -1337,6 +1337,71 @@ impl ToolHandler for ContextRefreshToolHandler {
     }
 }
 
+// === Startup-done tool handler (FIX1c) ===
+
+/// The shared `tttt_startup_done` signal between the MCP tool and the app:
+/// the handler records the call, the TUI event loop consumes it and
+/// releases the held startup items for the root session. The app sets
+/// `inject_configured` when a STARTUP inject is armed, so the tool can
+/// answer a plain "nothing held" text when there is no gate.
+#[derive(Debug, Default)]
+pub struct StartupDoneSignal {
+    /// When the tool was first called; later calls are ignored (idempotent).
+    pub called_at: Option<Instant>,
+    /// Set by the app when the STARTUP inject is configured and armed.
+    pub inject_configured: bool,
+}
+
+pub type SharedStartupDoneSignal = Arc<Mutex<StartupDoneSignal>>;
+
+/// Handles the `tttt_startup_done` tool call: routes to the app through the
+/// shared signal (the same channel the other app-side tools use).
+pub struct StartupDoneToolHandler {
+    signal: SharedStartupDoneSignal,
+}
+
+impl StartupDoneToolHandler {
+    pub fn new(signal: SharedStartupDoneSignal) -> Self {
+        Self { signal }
+    }
+
+    fn handle_startup_done(&self) -> Result<Value> {
+        let mut signal = self
+            .signal
+            .lock()
+            .map_err(|e| McpError::Protocol(e.to_string()))?;
+        if !signal.inject_configured {
+            // No STARTUP inject configured (or its file was missing): nothing
+            // is held — a short text, not an error.
+            return Ok(json!({
+                "status": "ok",
+                "message": "Nothing held: no STARTUP inject is configured."
+            }));
+        }
+        if signal.called_at.is_none() {
+            signal.called_at = Some(Instant::now());
+        }
+        // Idempotent: repeat calls change nothing.
+        Ok(json!({
+            "status": "ok",
+            "message": "Startup done recorded; held scheduled items are released."
+        }))
+    }
+}
+
+impl ToolHandler for StartupDoneToolHandler {
+    fn handle_tool_call(&mut self, name: &str, _args: &Value) -> Result<Value> {
+        match name {
+            "tttt_startup_done" => self.handle_startup_done(),
+            _ => Err(McpError::ToolNotFound(name.to_string())),
+        }
+    }
+
+    fn tool_definitions(&self) -> Vec<Value> {
+        crate::tools::startup_tool_definitions()
+    }
+}
+
 // === Sidebar message tool handler ===
 
 /// Shared sidebar messages type.
@@ -2405,6 +2470,56 @@ mod tests {
         let mut handler = make_scheduler_handler();
         let result = handler.handle_tool_call("tttt_cron_delete", &json!({"job_id": "nope"}));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn startup_done_tool_records_the_signal_idempotently() {
+        let signal: SharedStartupDoneSignal = Arc::new(Mutex::new(StartupDoneSignal::default()));
+        let mut handler = StartupDoneToolHandler::new(signal.clone());
+
+        // The tool is advertised with the exact brief description.
+        let defs = handler.tool_definitions();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["name"], "tttt_startup_done");
+        assert_eq!(
+            defs[0]["description"],
+            "Call once when you have finished the STARTUP instructions; releases scheduled items held since tttt started"
+        );
+
+        // No STARTUP inject configured: a short "nothing held" text, not an
+        // error — and nothing is recorded.
+        let result = handler.handle_tool_call("tttt_startup_done", &json!({})).unwrap();
+        assert_eq!(result["status"], "ok");
+        assert!(result["message"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing held"), "{result}");
+        assert!(signal.lock().unwrap().called_at.is_none());
+
+        // The app arms the STARTUP inject; now the call routes to the app.
+        signal.lock().unwrap().inject_configured = true;
+        let result = handler.handle_tool_call("tttt_startup_done", &json!({})).unwrap();
+        assert_eq!(result["status"], "ok");
+        let first = signal.lock().unwrap().called_at.expect("call recorded");
+
+        // Idempotent: a second call changes nothing.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let result = handler.handle_tool_call("tttt_startup_done", &json!({})).unwrap();
+        assert_eq!(result["status"], "ok");
+        assert_eq!(signal.lock().unwrap().called_at, Some(first), "idempotent");
+    }
+
+    #[test]
+    fn startup_done_tool_routes_through_the_composite() {
+        let signal: SharedStartupDoneSignal = Arc::new(Mutex::new(StartupDoneSignal::default()));
+        signal.lock().unwrap().inject_configured = true;
+        let mut composite = CompositeToolHandler::new();
+        composite.add_handler(Box::new(SchedulerToolHandler::new_owned(Scheduler::new())));
+        composite.add_handler(Box::new(StartupDoneToolHandler::new(signal.clone())));
+
+        let result = composite.handle_tool_call("tttt_startup_done", &json!({})).unwrap();
+        assert_eq!(result["status"], "ok");
+        assert!(signal.lock().unwrap().called_at.is_some());
     }
 
     #[test]
