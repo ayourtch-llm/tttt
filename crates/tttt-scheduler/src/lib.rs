@@ -1,6 +1,11 @@
 mod error;
+mod persist;
 
 pub use error::{SchedulerError, Result};
+pub use persist::{
+    LateReminder, LoadOutcome, MissedReminder, PersistedCron, PersistedReminder, PersistedState,
+    STATE_VERSION,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -27,7 +32,7 @@ impl BusyPolicy {
 }
 
 /// A one-shot reminder.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reminder {
     pub id: String,
     pub message: String,
@@ -41,7 +46,7 @@ pub struct Reminder {
 }
 
 /// A recurring cron job.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CronJob {
     pub id: String,
     pub expression: String,
@@ -73,6 +78,20 @@ pub struct Scheduler {
     /// Monotonic counter used as BTreeMap key to maintain insertion order
     /// while allowing multiple reminders at the same logical time.
     epoch: Instant,
+    /// Wall-clock (unix epoch) seconds when `epoch` was taken; the anchor for
+    /// converting between `Instant` fire times and persisted unix times.
+    unix_at_epoch: u64,
+    /// Bumped on every change to the cron/reminder set (create, delete, a
+    /// reminder firing, a cron firing that moves next_fire). The app watches
+    /// this to know when the state file must be rewritten.
+    mutation_count: u64,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Scheduler {
@@ -83,6 +102,8 @@ impl Scheduler {
             next_reminder_id: 1,
             next_cron_id: 1,
             epoch: Instant::now(),
+            unix_at_epoch: unix_now_secs(),
+            mutation_count: 0,
         }
     }
 
@@ -94,7 +115,15 @@ impl Scheduler {
             next_reminder_id: 1,
             next_cron_id: 1,
             epoch,
+            unix_at_epoch: unix_now_secs(),
+            mutation_count: 0,
         }
+    }
+
+    /// Count of changes to the cron/reminder set since the scheduler was
+    /// created. Callers persisting the set compare this to detect changes.
+    pub fn mutation_count(&self) -> u64 {
+        self.mutation_count
     }
 
     /// Add a one-shot reminder, delivered to `session_id` (or the first session).
@@ -116,6 +145,7 @@ impl Scheduler {
         };
 
         self.reminders.entry(key).or_default().push(reminder);
+        self.mutation_count += 1;
         id
     }
 
@@ -143,6 +173,7 @@ impl Scheduler {
         };
 
         self.cron_jobs.insert(id.clone(), job);
+        self.mutation_count += 1;
         Ok(id)
     }
 
@@ -151,6 +182,7 @@ impl Scheduler {
         self.cron_jobs
             .remove(id)
             .ok_or_else(|| SchedulerError::NotFound(id.to_string()))?;
+        self.mutation_count += 1;
         Ok(())
     }
 
@@ -187,9 +219,13 @@ impl Scheduler {
             // cannot linger in the map and be walked on every tick.
             Some((key, true)) => {
                 self.reminders.remove(&key);
+                self.mutation_count += 1;
                 Ok(())
             }
-            Some((_, false)) => Ok(()),
+            Some((_, false)) => {
+                self.mutation_count += 1;
+                Ok(())
+            }
             None => Err(SchedulerError::NotFound(id.to_string())),
         }
     }
@@ -197,7 +233,6 @@ impl Scheduler {
     /// Tick the scheduler, returning all events that should fire at or before `now`.
     pub fn tick(&mut self, now: Instant) -> Vec<SchedulerEvent> {
         let mut events = Vec::new();
-
         // Fire due reminders
         let now_key = now.duration_since(self.epoch).as_millis() as u64;
         let due_keys: Vec<u64> = self
@@ -232,6 +267,12 @@ impl Scheduler {
                     }
                 }
             }
+        }
+
+        // Any fired reminder/consumed entry or moved cron next_fire is a
+        // change to the persisted set.
+        if !events.is_empty() {
+            self.mutation_count += 1;
         }
 
         events
@@ -281,7 +322,7 @@ impl Default for Scheduler {
 /// - Cron-style: "*/5 * * * *" (every 5 minutes), "*/1 * * * *" (every minute)
 /// - Shorthand cron: "*/5" (every 5 minutes)
 /// - Human: "every 30 seconds", "every 2 minutes", "every 1 hour"
-fn parse_interval(expr: &str) -> Result<Duration> {
+pub(crate) fn parse_interval(expr: &str) -> Result<Duration> {
     let expr = expr.trim();
 
     // Compact: "10s", "5m", "1h"
