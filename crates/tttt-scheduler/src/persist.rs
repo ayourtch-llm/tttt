@@ -232,6 +232,7 @@ impl Scheduler {
                     next_fire: Some(next_fire),
                 };
                 self.cron_jobs.insert(job.id.clone(), job);
+                self.mutation_count += 1;
                 outcome.future_crons.push(saved.id.clone());
             } else {
                 // Overdue: report exactly one fire regardless of how many
@@ -268,6 +269,7 @@ impl Scheduler {
             fire_at: Some(fire_at),
         };
         self.reminders.entry(key).or_default().push(reminder);
+        self.mutation_count += 1;
         id
     }
 
@@ -323,6 +325,37 @@ impl Scheduler {
     /// Current wall-clock time, derived from the scheduler's epoch anchor.
     pub fn unix_now(&self) -> u64 {
         self.unix_at_epoch.saturating_add(self.epoch.elapsed().as_secs())
+    }
+
+    /// Replace session ids that fail the `exists` check with `None` (the
+    /// first-session fallback), for entries restored from a state file after
+    /// a restart. Session ids are positional, so an id from a previous run
+    /// may point nowhere; the fallback is the same one `CronJob` delivery
+    /// already uses. Returns the number of rewritten entries.
+    pub fn rewrite_missing_session_ids(&mut self, exists: impl Fn(&str) -> bool) -> usize {
+        let mut rewritten = 0;
+        for (_key, rs) in self.reminders.iter_mut() {
+            for r in rs.iter_mut() {
+                if let Some(sid) = &r.session_id {
+                    if !exists(sid) {
+                        r.session_id = None;
+                        rewritten += 1;
+                    }
+                }
+            }
+        }
+        for job in self.cron_jobs.values_mut() {
+            if let Some(sid) = &job.session_id {
+                if !exists(sid) {
+                    job.session_id = None;
+                    rewritten += 1;
+                }
+            }
+        }
+        if rewritten > 0 {
+            self.mutation_count += 1;
+        }
+        rewritten
     }
 }
 
@@ -569,12 +602,16 @@ mod tests {
             next_fire: None,
         };
         sched.arm_cron(job, e).unwrap();
-        let events = sched.tick(e + Duration::from_secs(1));
+        // Arming schedules the NEXT fire one interval out; the single
+        // catch-up fire itself is delivered by the caller from the pending
+        // item, not by tick.
+        assert!(sched.tick(e + Duration::from_secs(1)).is_empty());
+        let events = sched.tick(e + Duration::from_secs(10));
         assert_eq!(events.len(), 1);
         // The overdue fire is a single event even though 360 intervals passed.
         assert!(matches!(events[0], crate::SchedulerEvent::CronFired(ref j) if j.id == "cron-1"));
-        assert!(sched.tick(e + Duration::from_secs(5)).is_empty());
-        assert_eq!(sched.tick(e + Duration::from_secs(11)).len(), 1);
+        assert!(sched.tick(e + Duration::from_secs(15)).is_empty());
+        assert_eq!(sched.tick(e + Duration::from_secs(22)).len(), 1);
     }
 
     #[test]

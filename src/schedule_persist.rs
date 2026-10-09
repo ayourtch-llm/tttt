@@ -429,7 +429,17 @@ pub(crate) fn setup_persistence<B: PtyBackend>(
         }
     };
 
-    let outcome = sched.lock().unwrap().load_persisted(&state, late_max_secs);
+    let outcome = {
+        let mut s = sched.lock().unwrap();
+        let outcome = s.load_persisted(&state, late_max_secs);
+        // Loaded session ids that point nowhere behave like None (first
+        // session); ids whose session now runs a different command are
+        // handled per-entry below.
+        let mgr = sessions.lock().unwrap();
+        s.rewrite_missing_session_ids(|sid| mgr.exists(sid));
+        drop(mgr);
+        outcome
+    };
 
     let mut command_of = |id: &str| -> Option<String> {
         let mgr = sessions.lock().unwrap();
@@ -452,11 +462,20 @@ pub(crate) fn setup_persistence<B: PtyBackend>(
         {
             missed.push((late.reminder.id.clone(), late.reminder.message.clone()));
         } else {
+            // A session id that does not exist after restart behaves like
+            // None (first session) — the same fallback CronJob already uses.
+            let mut session_id = late.reminder.session_id.clone();
+            if let Some(sid) = &session_id {
+                let exists = sessions.lock().unwrap().exists(sid);
+                if !exists {
+                    session_id = None;
+                }
+            }
             pending.push(PendingStartupItem::LateReminder {
                 entry: PersistedReminder {
                     id: late.reminder.id,
                     message: late.reminder.message,
-                    session_id: late.reminder.session_id,
+                    session_id,
                     session_command: late.session_command,
                     fire_at_unix: late.was_due_unix,
                 },
@@ -470,6 +489,12 @@ pub(crate) fn setup_persistence<B: PtyBackend>(
             // A cron aimed at a session that now runs something else: deliver
             // like session None (first session) instead.
             entry.session_id = None;
+        } else if let Some(sid) = &entry.session_id {
+            // Unknown session id behaves like None (first-session fallback).
+            let exists = sessions.lock().unwrap().exists(sid);
+            if !exists {
+                entry.session_id = None;
+            }
         }
         pending.push(PendingStartupItem::OverdueCron { entry });
     }
@@ -994,6 +1019,58 @@ mod tests {
         assert!(!session_identity_changed(&Some("pty-1".into()), &None, &mut command_of));
         // No target session: never a mismatch.
         assert!(!session_identity_changed(&None, &Some("x".into()), &mut command_of));
+    }
+
+    #[test]
+    fn loaded_session_id_that_no_longer_exists_falls_back_to_first_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let sched = Arc::new(Mutex::new(Scheduler::new()));
+        // Only pty-1 exists; the saved entries target the vanished pty-9.
+        let sessions = sessions_with(&[("pty-1", "claude")]);
+        write_state_file(
+            &path,
+            &PersistedState {
+                version: STATE_VERSION,
+                next_reminder_id: 2,
+                next_cron_id: 2,
+                reminders: vec![PersistedReminder {
+                    id: "reminder-1".into(),
+                    message: "aimed at a gone session".into(),
+                    session_id: Some("pty-9".into()),
+                    session_command: Some("sonnet".into()),
+                    fire_at_unix: now_unix() - 60, // late but within max
+                }],
+                crons: vec![PersistedCron {
+                    id: "cron-1".into(),
+                    expression: "30s".into(),
+                    command: "tick".into(),
+                    session_id: Some("pty-9".into()),
+                    session_command: None,
+                    if_busy: BusyPolicy::Drop,
+                    next_fire_unix: now_unix() + 30,
+                }],
+            },
+        );
+
+        let setup = setup_persistence(Some(&path), false, &sched, &sessions, 3600);
+        // Not treated as missed — delivered to the first session instead.
+        assert!(!setup
+            .pending
+            .iter()
+            .any(|i| matches!(i, PendingStartupItem::MissedSummary { .. })));
+        match &setup.pending[..] {
+            [PendingStartupItem::LateReminder { entry, .. }] => {
+                assert_eq!(entry.session_id, None);
+            }
+            other => panic!("unexpected pending items: {other:?}"),
+        }
+        // The future cron restored into the scheduler also falls back to the
+        // first session.
+        let s = sched.lock().unwrap();
+        assert_eq!(s.cron_count(), 1);
+        assert_eq!(s.list_cron()[0].session_id, None);
+        assert_eq!(s.list_cron()[0].id, "cron-1");
     }
 
     // --- id counters continue above loaded ids (file-level) ---
