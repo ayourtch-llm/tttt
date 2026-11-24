@@ -1433,6 +1433,10 @@ impl App {
     pub fn setup_startup_inject(&mut self, root_session_id: &str) {
         let Some(path) = self.config.inject_file.clone() else { return };
         if !path.exists() {
+            let _ = self.logger.log_event(&LogEvent::new(
+                root_session_id.to_string(), LogDirection::Meta,
+                format!("[STARTUP] injection stopped: inject file not found: {}", path.display()).into_bytes(),
+            ));
             self.queue_startup_message(format!(
                 "Warning: --inject-file {} not found, skipping startup injection",
                 path.display()
@@ -1467,6 +1471,10 @@ impl App {
                 self.startup_done_signal.lock().unwrap().inject_configured = true;
             }
             Err(e) => {
+                let _ = self.logger.log_event(&LogEvent::new(
+                    root_session_id.to_string(), LogDirection::Meta,
+                    format!("[STARTUP] injection stopped: watcher setup error: {e}").into_bytes(),
+                ));
                 eprintln!("Warning: failed to set up startup inject watcher: {}", e);
             }
         }
@@ -1482,43 +1490,49 @@ impl App {
             ));
             // A dropped STARTUP inject would never be typed; the held items
             // must not wait for it forever.
-            self.record_startup_inject_failed(session_id, text);
+            self.record_startup_inject_failed(session_id, text, "injection queue full");
             return;
         }
         self.pending_injection_queue.push_back((session_id.to_string(), text.to_string()));
     }
 
-    /// Record that the STARTUP inject was actually typed into its target
-    /// session (called from the injection drain once `send_keys` succeeded).
-    /// Only the exact configured instruction into the configured session
-    /// counts as the delivery.
-    fn record_startup_inject_typed(&mut self, target: &str, text: &str) {
-        if let Some(state) = self.startup_inject.as_mut() {
-            if matches!(state.status, StartupInjectStatus::Armed)
+    /// Share the exact startup identity between retry arming and delivery tracking.
+    fn is_armed_startup_inject(&self, target: &str, text: &str) -> bool {
+        self.startup_inject.as_ref().is_some_and(|state| {
+            matches!(state.status, StartupInjectStatus::Armed)
                 && target == state.target
                 && text == state.instruction
-            {
-                let now = Instant::now();
-                state.delivered_at = Some(now);
-                state.status = StartupInjectStatus::Delivered(now);
-                let _ = self.logger.log_event(&LogEvent::new(
-                    target.to_string(), LogDirection::Meta,
-                    b"[STARTUP] handoff inject delivered; held startup items wait for tttt_startup_done".to_vec(),
-                ));
-            }
+        })
+    }
+
+    /// Record that the exact STARTUP instruction was typed into its target.
+    fn record_startup_inject_typed(&mut self, target: &str, text: &str) {
+        if !self.is_armed_startup_inject(target, text) { return; }
+        if let Some(state) = self.startup_inject.as_mut() {
+            let now = Instant::now();
+            state.delivered_at = Some(now);
+            state.status = StartupInjectStatus::Delivered(now);
+            let _ = self.logger.log_event(&LogEvent::new(
+                target.to_string(), LogDirection::Meta,
+                b"[STARTUP] handoff inject delivered; held startup items wait for tttt_startup_done".to_vec(),
+            ));
         }
     }
 
     /// Record that the STARTUP inject can never be typed (the send failed or
     /// the injection queue dropped it): without this the held items for the
     /// root session would wait forever. They fall back to today's rule.
-    fn record_startup_inject_failed(&mut self, target: &str, text: &str) {
+    fn record_startup_inject_failed(&mut self, target: &str, text: &str, reason: &str) {
         if let Some(state) = self.startup_inject.as_mut() {
             if matches!(state.status, StartupInjectStatus::Armed)
                 && target == state.target
                 && text == state.instruction
             {
                 state.status = StartupInjectStatus::Failed;
+                let _ = self.logger.log_event(&LogEvent::new(
+                    target.to_string(), LogDirection::Meta,
+                    format!("[STARTUP] injection stopped: {reason}").into_bytes(),
+                ));
             }
         }
     }
@@ -1559,6 +1573,10 @@ impl App {
     fn drain_startup_done_signal(&mut self) {
         let called_at = self.startup_done_signal.lock().unwrap().called_at;
         let Some(called_at) = called_at else { return };
+        crate::injected_enter::cancel_startup_enters(
+            &mut self.pending_delayed_enters, &mut self.logger,
+            "startup-done signal received",
+        );
         let Some(state) = self.startup_inject.as_mut() else { return };
         if matches!(state.status, StartupInjectStatus::Delivered(_)) {
             state.status = StartupInjectStatus::Done(called_at);
@@ -2144,18 +2162,19 @@ impl App {
                     .map_or(true, |t| t.elapsed() >= std::time::Duration::from_millis(INJECTION_PACE_MS));
                 if can_inject {
                     if let Some((target_id, text)) = self.pending_injection_queue.pop_front() {
+                        let startup = self.is_armed_startup_inject(&target_id, &text);
                         let mut mgr = self.sessions.lock().unwrap();
-                        let pending = if let Ok(session) = mgr.get_mut(&target_id) {
-                            // Strip trailing \r/\n — a delayed [ENTER] will be queued below.
+                        let pending = mgr.get_mut(&target_id).and_then(|session| {
+                            // Strip trailing CR/LF; the initial Enter is still delayed.
                             let clean = text.trim_end_matches(|c| c == '\r' || c == '\n');
-                            session.send_injection(clean).ok().map(|()| {
-                                PendingEnter::new(session, clean, Instant::now())
-                            })
-                        } else {
-                            None
-                        };
+                            session.send_injection(clean)?;
+                            let now = Instant::now();
+                            let mut pending = PendingEnter::new(session, clean, now);
+                            if startup { pending.arm_startup_retry(now); }
+                            Ok(pending)
+                        });
                         drop(mgr);
-                        if let Some(pending) = pending {
+                        if let Ok(pending) = pending {
                             let _ = self.logger.log_event(&LogEvent::new(
                                 target_id.clone(), LogDirection::Meta,
                                 format!("[NOTIFICATION] {}", text).into_bytes(),
@@ -2165,12 +2184,12 @@ impl App {
                             // releases the held startup items for the root
                             // session (FIX1b).
                             self.record_startup_inject_typed(&target_id, &text);
-                        } else {
+                        } else if let Err(error) = pending {
                             let _ = self.logger.log_event(&LogEvent::new(
                                 target_id.clone(), LogDirection::Meta,
-                                format!("[NOTIFICATION-DROPPED] target session gone or send failed: {}", text).into_bytes(),
+                                format!("[NOTIFICATION-DROPPED] injection delivery error: {error}: {text}").into_bytes(),
                             ));
-                            self.record_startup_inject_failed(&target_id, &text);
+                            self.record_startup_inject_failed(&target_id, &text, &error.to_string());
                         }
                         self.last_injection_time = Some(Instant::now());
                     }
@@ -2183,7 +2202,13 @@ impl App {
             // Surface any async web-server error in the root terminal.
             self.drain_web_status();
 
-            if self.check_session_exit() { break; }
+            if self.check_session_exit() {
+                crate::injected_enter::cancel_startup_enters(
+                    &mut self.pending_delayed_enters, &mut self.logger,
+                    "target session exited",
+                );
+                break;
+            }
 
             let events = self.scheduler.lock().unwrap().tick(std::time::Instant::now());
             for event in events { self.handle_scheduler_event(event); }
@@ -2195,6 +2220,13 @@ impl App {
             self.maybe_write_state_file();
             self.drain_context_refresh_requests();
         }
+
+        crate::injected_enter::cancel_startup_enters(
+            &mut self.pending_delayed_enters, &mut self.logger,
+            if self.restart_root_requested { "root restart requested" }
+            else if self.reload_requested { "reload requested" }
+            else { "event loop stopped" },
+        );
 
         // Capture last screen content from root session for diagnostics
         if let Some(ref id) = self.active_session {
@@ -3530,7 +3562,17 @@ impl App {
     }
 
     /// Send any pending Enter keystrokes whose delay has elapsed.
-    fn drain_pending_delayed_enters(&mut self) {        crate::injected_enter::drain_delayed_enters(
+    fn drain_pending_delayed_enters(&mut self) {
+        // Hold the completion lock across the check/write so a received signal
+        // cannot race with a startup retry.
+        let done = self.startup_done_signal.lock().unwrap();
+        if done.called_at.is_some() {
+            crate::injected_enter::cancel_startup_enters(
+                &mut self.pending_delayed_enters, &mut self.logger,
+                "startup-done signal received",
+            );
+        }
+        crate::injected_enter::drain_delayed_enters(
             &mut self.pending_delayed_enters,
             &mut self.sessions.lock().unwrap(),
             &mut self.logger,
@@ -4732,7 +4774,7 @@ mod tests {
         ));
 
         // A failed send AFTER the delivery changes nothing.
-        app.record_startup_inject_failed("pty-1", &instruction);
+        app.record_startup_inject_failed("pty-1", &instruction, "injection queue full");
         assert!(matches!(
             app.startup_inject.as_ref().unwrap().status,
             StartupInjectStatus::Delivered(_)
@@ -4750,7 +4792,7 @@ mod tests {
         // The inject can never be typed (send failed / queue dropped it):
         // the gate disarms and today's rule releases on the process cap.
         let instruction = app.startup_inject.as_ref().unwrap().instruction.clone();
-        app.record_startup_inject_failed("pty-1", &instruction);
+        app.record_startup_inject_failed("pty-1", &instruction, "injection queue full");
         app.server_start_time = Instant::now() - std::time::Duration::from_secs(91);
         app.drain_pending_startup();
         let mut s = app.scheduler.lock().unwrap();
