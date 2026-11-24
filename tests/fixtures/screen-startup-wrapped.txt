@@ -1,0 +1,23 @@
+Starting Claude...
+
+──────────────────────────────────────────────────
+❯ STARTUP: Please read docs/startup-session-
+  handoff-instructions.md and follow the
+  instructions in it. When you have finished them,
+  call the tttt_startup_done tool.
+──────────────────────────────────────────────────
+? for shortcuts
+
+
+
+
+
+
+
+
+
+
+
+
+
+

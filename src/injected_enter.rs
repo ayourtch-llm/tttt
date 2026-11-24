@@ -43,6 +43,9 @@ impl PendingEnter {
         }
     }
 
+    /// Opt the exact configured STARTUP delivery into slow recovery.
+    pub(crate) fn arm_startup_retry(&mut self, _now: Instant) {}
+
     fn log(&self, logger: &mut impl LogSink, message: String) {
         let _ = logger.log_event(&LogEvent::new(
             self.session_id.clone(),
@@ -341,6 +344,14 @@ pub(crate) fn drain_delayed_enters<B: PtyBackend>(
     });
 }
 
+/// Stop STARTUP recovery when the shared completion signal or shutdown arrives.
+pub(crate) fn cancel_startup_enters(
+    _pending: &mut Vec<PendingEnter>,
+    _logger: &mut impl LogSink,
+    _reason: &str,
+) {
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +469,98 @@ mod tests {
         fn backend(&self) -> &ScriptedPty {
             self.sessions.get("target").unwrap().backend()
         }
+    }
+
+    const STARTUP_TEXT: &str = "STARTUP: Please read docs/startup-session-handoff-instructions.md and follow the instructions in it. When you have finished them, call the tttt_startup_done tool.";
+    const STARTUP_SCREEN: &str = include_str!("../tests/fixtures/screen-startup-wrapped.txt");
+
+    fn startup_harness() -> Harness {
+        let mut h = Harness::new(STARTUP_TEXT);
+        h.pending[0].arm_startup_retry(h.start);
+        show_startup_screen(&mut h, "Starting Claude...");
+        h.tick(100); // First Enter is ignored while the composer is absent.
+        h.tick(1100); // Normal verification cannot identify input yet.
+        h
+    }
+
+    fn show_startup_screen(h: &mut Harness, screen: &str) {
+        let session = h.sessions.get_mut("target").unwrap();
+        session.resize(50, 23).unwrap();
+        session.backend_mut().io.queue_output(
+            format!("\x1b[2J\x1b[H{}\x1b[23;1H", screen.trim_end_matches('\n').replace('\n', "\r\n")).as_bytes(),
+        );
+        session.pump().unwrap();
+    }
+
+    fn startup_logs(h: &Harness) -> String {
+        assert!(h.logger.0.iter().all(|event| event.direction == Direction::Meta));
+        h.logger.0.iter().map(|event| String::from_utf8_lossy(&event.data)).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn startup_delayed_composer_retries_at_five_seconds() {
+        let mut h = startup_harness();
+        h.tick(3000);
+        // A wide composer holds the same instruction on one row.
+        let session = h.sessions.get_mut("target").unwrap();
+        session.resize(180, 23).unwrap();
+        session.inject_screen_data(format!("\x1b[2J\x1b[H{}\r\n❯ {}\r\n{}\x1b[23;1H", "─".repeat(180), STARTUP_TEXT, "─".repeat(180)).as_bytes());
+        h.tick(4999);
+        assert_eq!(h.backend().enters, 1);
+        h.tick(5000);
+        assert_eq!(h.backend().enters, 2, "late composer needs the slow retry");
+        assert!(startup_logs(&h).contains("[STARTUP-ENTER-RETRY 1]"));
+    }
+
+    #[test]
+    fn startup_four_line_framed_fixture_matches_and_retries() {
+        let mut h = startup_harness();
+        h.tick(3000);
+        show_startup_screen(&mut h, STARTUP_SCREEN);
+        let session = h.sessions.get("target").unwrap();
+        assert_eq!(session.screen().size(), (50, 23));
+        assert_eq!(STARTUP_SCREEN.lines().filter(|line| line.starts_with("  ")).count(), 3);
+        assert!(input_matches(session, STARTUP_TEXT));
+        h.tick(5000);
+        assert_eq!(h.backend().enters, 2);
+        assert!(startup_logs(&h).contains("[STARTUP-ENTER-RETRY 1]"));
+    }
+
+    #[test]
+    fn startup_different_or_glued_composer_stops_without_enter() {
+        for screen in [
+            "────────────────────\n❯ human draft\n────────────────────".to_owned(),
+            STARTUP_SCREEN.replace("❯ STARTUP", "❯ other STARTUP"),
+            STARTUP_SCREEN.replace("tttt_startup_done", "tttt_startup_nope"),
+        ] {
+            let mut h = startup_harness();
+            show_startup_screen(&mut h, &screen);
+            for ms in [5000, 15000, 30000] { h.tick(ms); }
+            assert_eq!(h.backend().enters, 1);
+            assert!(h.pending.is_empty());
+            assert!(startup_logs(&h).contains("[STARTUP-ENTER] stopped: composer holds different text"));
+        }
+    }
+
+    #[test]
+    fn startup_done_before_five_seconds_cancels_checks() {
+        let mut h = startup_harness();
+        cancel_startup_enters(&mut h.pending, &mut h.logger, "startup-done signal received");
+        show_startup_screen(&mut h, STARTUP_SCREEN);
+        for ms in [5000, 15000, 30000] { h.tick(ms); }
+        assert_eq!(h.backend().enters, 1);
+        assert!(h.pending.is_empty());
+        assert!(startup_logs(&h).contains("[STARTUP-ENTER] stopped: startup-done signal received"));
+    }
+
+    #[test]
+    fn startup_submitted_empty_composer_never_retries() {
+        let mut h = startup_harness();
+        show_startup_screen(&mut h, "────────────────────\n❯ \n────────────────────");
+        for ms in [5000, 15000, 30000] { h.tick(ms); }
+        assert_eq!(h.backend().enters, 1);
+        assert!(h.pending.is_empty());
+        assert!(startup_logs(&h).contains("[STARTUP-ENTER-GAVE-UP] composer empty"));
     }
 
     const OBSERVED_SCREEN: &str = include_str!("../tests/fixtures/screen-blank-prompt-cron.txt");
