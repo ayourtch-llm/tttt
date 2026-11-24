@@ -304,6 +304,7 @@ fn input_matches<B: PtyBackend>(session: &PtySession<B>, text: &str) -> bool {
 enum StartupInput {
     Unknown,
     Empty,
+    Incomplete,
     Matching,
     Different,
 }
@@ -352,7 +353,9 @@ fn startup_input<B: PtyBackend>(session: &PtySession<B>, text: &str) -> StartupI
     } else if remaining.is_empty() && !expected.is_empty() {
         StartupInput::Matching
     } else {
-        StartupInput::Different
+        // A redraw may have produced only the beginning of the instruction.
+        // It is not enough evidence to submit or to identify replacement text.
+        StartupInput::Incomplete
     }
 }
 
@@ -399,6 +402,7 @@ fn drain_startup_enter<B: PtyBackend>(
         }
         StartupInput::Unknown => "input composer not identifiable",
         StartupInput::Empty => "composer empty; no evidence of pending instruction",
+        StartupInput::Incomplete => "composer shows only a prefix of startup instruction",
         StartupInput::Matching
             if session.idle_seconds_at(now) < STARTUP_OUTPUT_IDLE.as_secs_f64() =>
         {
@@ -414,7 +418,7 @@ fn drain_startup_enter<B: PtyBackend>(
             startup.retries += 1;
             let retry = startup.retries;
             enter.log(logger, format!("[STARTUP-ENTER-RETRY {retry}] exact startup instruction remains in idle composer"));
-            "final retry sent; submission remains unconfirmed"
+            "retry sent; submission remains unconfirmed"
         }
     };
     let startup = enter.startup.as_mut().unwrap();
@@ -777,7 +781,10 @@ mod tests {
                 .count(),
             3
         );
+        let rendered: Vec<_> = session.screen().screen().rows(0, 50).collect();
+        assert_eq!(rendered, STARTUP_SCREEN.lines().collect::<Vec<_>>());
         assert!(input_matches(session, STARTUP_TEXT));
+        assert_eq!(startup_input(session, STARTUP_TEXT), StartupInput::Matching);
         h.tick(5000);
         assert_eq!(h.backend().enters, 2);
         assert!(startup_logs(&h).contains("[STARTUP-ENTER-RETRY 1]"));
@@ -830,6 +837,256 @@ mod tests {
         assert_eq!(h.backend().enters, 1);
         assert!(h.pending.is_empty());
         assert!(startup_logs(&h).contains("[STARTUP-ENTER-GAVE-UP] composer empty"));
+    }
+
+    #[test]
+    fn startup_later_checks_are_absolute_and_unknown_layout_is_not_terminal() {
+        for appears_at in [5000, 15000, 30000] {
+            let mut h = startup_harness();
+            for ms in [5000, 15000, 30000] {
+                h.tick(ms - 1);
+                assert_eq!(h.backend().enters, 1);
+                if ms == appears_at {
+                    show_startup_screen(&mut h, STARTUP_SCREEN);
+                }
+                h.tick(ms);
+                if ms == appears_at {
+                    assert_eq!(h.backend().enters, 2);
+                    break;
+                }
+                assert_eq!(h.backend().enters, 1);
+                assert_eq!(
+                    h.pending.len(),
+                    1,
+                    "an unknown composer must remain eligible"
+                );
+            }
+        }
+        let mut h = startup_harness();
+        for ms in [5000, 15000, 30000, 60000] {
+            h.tick(ms);
+        }
+        assert_eq!(h.backend().enters, 1);
+        assert!(h.pending.is_empty());
+        let log = startup_logs(&h);
+        assert_eq!(log.matches("[STARTUP-ENTER-GAVE-UP]").count(), 1);
+        assert!(log.contains("input composer not identifiable"));
+    }
+
+    #[test]
+    fn startup_retries_are_bounded_without_catching_up_in_a_burst() {
+        let mut h = startup_harness();
+        h.sessions
+            .get_mut("target")
+            .unwrap()
+            .backend_mut()
+            .ignore_enters = usize::MAX;
+        show_startup_screen(&mut h, STARTUP_SCREEN);
+        for (ms, enters) in [
+            (5000, 2),
+            (14999, 2),
+            (15000, 3),
+            (29999, 3),
+            (30000, 4),
+            (60000, 4),
+        ] {
+            h.tick(ms);
+            assert_eq!(h.backend().enters, enters);
+        }
+        assert!(h.pending.is_empty());
+        assert!(startup_logs(&h).contains("[STARTUP-ENTER-RETRY 3]"));
+        assert!(startup_logs(&h).contains("submission remains unconfirmed"));
+
+        let mut h = startup_harness();
+        show_startup_screen(&mut h, STARTUP_SCREEN);
+        h.tick(31000);
+        h.tick(31001);
+        assert_eq!(
+            h.backend().enters,
+            2,
+            "one send for all overdue opportunities"
+        );
+        assert!(h.pending.is_empty());
+    }
+
+    #[test]
+    fn startup_partial_composer_waits_for_a_complete_instruction() {
+        let mut h = startup_harness();
+        show_startup_screen(
+            &mut h,
+            &STARTUP_SCREEN.replace("  call the tttt_startup_done tool.", ""),
+        );
+        h.tick(5000);
+        assert_eq!(h.backend().enters, 1);
+        assert_eq!(
+            h.pending.len(),
+            1,
+            "a partially drawn instruction is not replacement input"
+        );
+        assert!(startup_logs(&h).contains("composer shows only a prefix of startup instruction"));
+        show_startup_screen(&mut h, STARTUP_SCREEN);
+        h.tick(15000);
+        assert_eq!(h.backend().enters, 2);
+    }
+
+    #[test]
+    fn startup_busy_output_skips_a_check_then_recovers() {
+        let mut h = startup_harness();
+        show_startup_screen(&mut h, STARTUP_SCREEN); // pump updates the output clock
+        let now = Instant::now();
+        // Put the first slow deadline immediately after this output, on the
+        // actual session clock, without sleeping or changing the idle detector.
+        h.start = now - Duration::from_secs(5);
+        h.pending[0].startup.as_mut().unwrap().injected_at = h.start;
+        h.tick_at(now);
+        assert_eq!(h.backend().enters, 1);
+        assert_eq!(h.pending.len(), 1);
+        assert!(startup_logs(&h).contains("output is not idle for one second"));
+        h.tick(15000);
+        assert_eq!(h.backend().enters, 2);
+    }
+
+    #[test]
+    fn startup_intervening_input_cancels_even_before_its_echo_or_next_check() {
+        for input in 0..4 {
+            let mut h = startup_harness();
+            show_startup_screen(&mut h, STARTUP_SCREEN);
+            let session = h.sessions.get_mut("target").unwrap();
+            match input {
+                0 => session.send_raw(b"human").unwrap(),
+                1 => {
+                    session.try_send_raw(b"human").unwrap();
+                }
+                2 => session.send_keys("another injection").unwrap(),
+                _ => {}
+            }
+            drain_delayed_enters(
+                &mut h.pending,
+                &mut h.sessions,
+                &mut h.logger,
+                h.start + Duration::from_secs(2),
+                |_| input == 3,
+            );
+            assert!(h.pending.is_empty());
+            h.tick(5000);
+            assert_eq!(h.backend().enters, 1);
+            assert!(startup_logs(&h).contains("[STARTUP-ENTER] stopped: intervening input"));
+        }
+    }
+
+    #[test]
+    fn startup_session_loss_and_write_error_log_underlying_reasons() {
+        for (failure, reason) in [
+            (0, "target session gone: session not found: target"),
+            (1, "target session exited"),
+            (2, "retry send error: session already exited"),
+        ] {
+            let mut h = startup_harness();
+            show_startup_screen(&mut h, STARTUP_SCREEN);
+            match failure {
+                0 => h.sessions = SessionManager::new(),
+                1 => h.sessions.get_mut("target").unwrap().kill().unwrap(),
+                _ => {
+                    h.sessions
+                        .get_mut("target")
+                        .unwrap()
+                        .backend_mut()
+                        .fail_writes = true
+                }
+            }
+            h.tick(5000);
+            assert!(h.pending.is_empty());
+            assert!(startup_logs(&h).contains(reason), "{}", startup_logs(&h));
+        }
+        let mut h = Harness::new(STARTUP_TEXT);
+        h.pending[0].arm_startup_retry(h.start);
+        h.sessions
+            .get_mut("target")
+            .unwrap()
+            .backend_mut()
+            .fail_writes = true;
+        h.tick(100);
+        assert!(h.pending.is_empty());
+        assert!(startup_logs(&h).contains("initial Enter send error: session already exited"));
+    }
+
+    #[test]
+    fn startup_submitted_retry_does_not_use_matching_history() {
+        let mut h = startup_harness();
+        show_startup_screen(&mut h, STARTUP_SCREEN);
+        h.tick(5000);
+        assert!(h.backend().submitted);
+        // Replay acceptance with the instruction now in history above an empty frame.
+        show_startup_screen(
+            &mut h,
+            &format!("{STARTUP_TEXT}\nAccepted\n────────────────────\n❯ \n────────────────────"),
+        );
+        h.tick(15000);
+        assert_eq!(h.pending.len(), 1);
+        h.tick(30000);
+        assert_eq!(h.backend().enters, 2);
+        assert!(h.pending.is_empty());
+    }
+
+    #[test]
+    fn startup_unknown_layouts_fail_closed_and_cursor_connected_prompt_works() {
+        for screen in [
+            format!("{STARTUP_TEXT}\x1b[?25l"),
+            format!("❯ {STARTUP_TEXT}\x1b[?25l"),
+            format!("{}\x1b[?2026h", STARTUP_SCREEN.replace('\n', "\r\n")),
+        ] {
+            let mut h = startup_harness();
+            h.sessions
+                .get_mut("target")
+                .unwrap()
+                .inject_screen_data(format!("\x1b[2J\x1b[H{screen}").as_bytes());
+            for ms in [5000, 15000, 30000] {
+                h.tick(ms);
+            }
+            assert_eq!(h.backend().enters, 1);
+            assert!(startup_logs(&h).contains("input composer not identifiable"));
+        }
+        let mut h = startup_harness();
+        h.sessions
+            .get_mut("target")
+            .unwrap()
+            .inject_screen_data(format!("\x1b[2J\x1b[H❯ {STARTUP_TEXT}").as_bytes());
+        h.tick(5000);
+        assert_eq!(h.backend().enters, 2);
+    }
+
+    #[test]
+    fn startup_full_text_guard_also_protects_normal_retries() {
+        let mut h = Harness::new(STARTUP_TEXT);
+        h.pending[0].arm_startup_retry(h.start);
+        show_startup_screen(
+            &mut h,
+            &STARTUP_SCREEN.replace("tttt_startup_done", "tttt_startup_nope"),
+        );
+        assert!(
+            input_matches(h.sessions.get("target").unwrap(), STARTUP_TEXT),
+            "legacy prefix matcher cannot distinguish this replacement"
+        );
+        h.tick(100);
+        h.tick(1100);
+        assert_eq!(h.backend().enters, 1);
+        assert!(h.pending.is_empty());
+        assert!(startup_logs(&h).contains("composer holds different text"));
+    }
+
+    #[test]
+    fn unarmed_startup_like_notification_keeps_normal_behavior() {
+        let mut h = Harness::new(STARTUP_TEXT);
+        show_startup_screen(&mut h, "Starting Claude...");
+        h.tick(100);
+        h.tick(1100);
+        assert!(h.pending.is_empty());
+        show_startup_screen(&mut h, STARTUP_SCREEN);
+        for ms in [5000, 15000, 30000] {
+            h.tick(ms);
+        }
+        assert_eq!(h.backend().enters, 1);
+        assert!(!startup_logs(&h).contains("[STARTUP-ENTER"));
     }
 
     const OBSERVED_SCREEN: &str = include_str!("../tests/fixtures/screen-blank-prompt-cron.txt");

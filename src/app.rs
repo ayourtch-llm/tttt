@@ -4782,6 +4782,38 @@ mod tests {
     }
 
     #[test]
+    fn startup_retry_identity_and_shared_completion_cancel_only_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = viewer_test_app();
+        add_live_session(&mut app, "pty-1", "claude");
+        arm_startup_inject(&mut app, &dir);
+        let instruction = app.startup_inject.as_ref().unwrap().instruction.clone();
+        assert!(!app.is_armed_startup_inject("pty-2", &instruction));
+        assert!(!app.is_armed_startup_inject("pty-1", instruction.trim_end()));
+        assert!(!app.is_armed_startup_inject("pty-1", "STARTUP: another notification"));
+        assert!(app.is_armed_startup_inject("pty-1", &instruction));
+        {
+            let mgr = app.sessions.lock().unwrap();
+            let session = mgr.get("pty-1").unwrap();
+            let now = Instant::now();
+            let mut startup = PendingEnter::new(session, instruction.trim_end(), now);
+            startup.arm_startup_retry(now);
+            app.pending_delayed_enters.push(startup);
+            app.pending_delayed_enters.push(PendingEnter::new(session, "ordinary notification", now));
+        }
+        app.record_startup_inject_typed("pty-1", &instruction);
+        assert!(!app.is_armed_startup_inject("pty-1", &instruction));
+        app.startup_done_signal.lock().unwrap().called_at = Some(Instant::now());
+        // The Enter drain checks the shared signal itself, even before the
+        // separate scheduler-gate drain has consumed it.
+        app.drain_pending_delayed_enters();
+        assert_eq!(app.pending_delayed_enters.len(), 1);
+        app.drain_startup_done_signal();
+        assert_eq!(app.pending_delayed_enters.len(), 1);
+        assert!(matches!(app.startup_inject.as_ref().unwrap().status, StartupInjectStatus::Done(_)));
+    }
+
+    #[test]
     fn failed_startup_inject_delivery_falls_back_to_todays_rule() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
