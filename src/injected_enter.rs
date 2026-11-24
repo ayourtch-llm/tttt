@@ -12,6 +12,21 @@ const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
+// Absolute offsets from the text write, independently of normal retry timing.
+const STARTUP_CHECK_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+const STARTUP_OUTPUT_IDLE: Duration = Duration::from_secs(1);
+
+struct StartupRetry {
+    injected_at: Instant,
+    normal_finished: bool,
+    checks: usize,
+    retries: usize,
+}
+
 pub(crate) struct PendingEnter {
     session_id: String,
     text: String,
@@ -22,6 +37,7 @@ pub(crate) struct PendingEnter {
     retries: usize,
     /// Sent as a bracketed paste, so the composer may show only a placeholder.
     pasted: bool,
+    startup: Option<StartupRetry>,
 }
 
 impl PendingEnter {
@@ -40,11 +56,24 @@ impl PendingEnter {
                 .injection_bytes(text)
                 .windows(6)
                 .any(|w| w == b"\x1b[200~"),
+            startup: None,
         }
     }
 
     /// Opt the exact configured STARTUP delivery into slow recovery.
-    pub(crate) fn arm_startup_retry(&mut self, _now: Instant) {}
+    pub(crate) fn arm_startup_retry(&mut self, now: Instant) {
+        self.startup = Some(StartupRetry {
+            injected_at: now,
+            normal_finished: false,
+            checks: 0,
+            retries: 0,
+        });
+    }
+
+    fn stop_startup(&mut self, logger: &mut impl LogSink, reason: &str) {
+        self.log(logger, format!("[STARTUP-ENTER] stopped: {reason}"));
+        self.startup = None;
+    }
 
     fn log(&self, logger: &mut impl LogSink, message: String) {
         let _ = logger.log_event(&LogEvent::new(
@@ -151,24 +180,29 @@ fn framed_input_end(lines: &[String], start: usize) -> Option<usize> {
 /// Require the latest identifiable prompt connected to the cursor, or the last
 /// framed composer, independently of cursor position or visibility. Unknown
 /// layouts and input whose identifying prefix has scrolled away fail closed.
-fn input_matches<B: PtyBackend>(session: &PtySession<B>, text: &str) -> bool {
+struct Composer {
+    screen: vt100::Screen,
+    start: usize,
+    input_col: u16,
+    end: u16,
+    framed_end: Option<usize>,
+}
+
+fn input_composer<B: PtyBackend>(session: &PtySession<B>) -> Option<Composer> {
     let mut screen = session.screen().screen().clone();
     screen.set_scrollback(0);
     if session.synchronized_output() {
-        return false;
+        return None;
     }
     let (row, col) = screen.cursor_position();
-    let (rows, cols) = screen.size();
+    let (_, cols) = screen.size();
     let lines: Vec<_> = screen.rows(0, cols).collect();
-    let Some(start) = lines
+    let start = lines
         .iter()
-        .rposition(|line| prompt_input_column(line).is_some())
-    else {
-        return false;
-    };
+        .rposition(|line| prompt_input_column(line).is_some())?;
     let input_col = prompt_input_column(&lines[start]).unwrap();
     if input_col >= cols {
-        return false;
+        return None;
     }
 
     let framed_end = framed_input_end(&lines, start);
@@ -179,7 +213,7 @@ fn input_matches<B: PtyBackend>(session: &PtySession<B>, text: &str) -> bool {
             || screen.hide_cursor()
             || (start == usize::from(row) && col < input_col)
         {
-            return false;
+            return None;
         }
         for (continuation, line) in lines
             .iter()
@@ -190,12 +224,33 @@ fn input_matches<B: PtyBackend>(session: &PtySession<B>, text: &str) -> bool {
             if !screen.row_wrapped((continuation - 1) as u16)
                 && (line.trim().is_empty() || !line.starts_with("  "))
             {
-                return false;
+                return None;
             }
         }
         row
     };
 
+    Some(Composer {
+        screen,
+        start,
+        input_col,
+        end,
+        framed_end,
+    })
+}
+
+fn input_matches<B: PtyBackend>(session: &PtySession<B>, text: &str) -> bool {
+    let Some(Composer {
+        screen,
+        start,
+        input_col,
+        end,
+        framed_end,
+    }) = input_composer(session)
+    else {
+        return false;
+    };
+    let (rows, cols) = screen.size();
     // Include the prompt column: tabs and wide glyphs must render at the same
     // columns as the real input. A normal screen height also avoids the VT100
     // parser's single-row wrap edge case. Overflow loses the prefix and fails closed.
@@ -245,6 +300,138 @@ fn input_matches<B: PtyBackend>(session: &PtySession<B>, text: &str) -> bool {
     true
 }
 
+#[derive(Debug, PartialEq)]
+enum StartupInput {
+    Unknown,
+    Empty,
+    Matching,
+    Different,
+}
+
+/// Compare every visible input character, allowing either hard or word wrapping
+/// between rows. Only row boundaries may omit a space; text within a row must
+/// match exactly after whitespace normalization. History/footer never participates.
+fn startup_input<B: PtyBackend>(session: &PtySession<B>, text: &str) -> StartupInput {
+    let Some(composer) = input_composer(session) else {
+        return StartupInput::Unknown;
+    };
+    let (_, cols) = composer.screen.size();
+    let mut expected = ScreenBuffer::with_scrollback(
+        cols,
+        u16::try_from(text.len().saturating_add(2)).unwrap_or(u16::MAX),
+        0,
+    );
+    expected.process(&vec![b' '; usize::from(composer.input_col)]);
+    expected.process(&process_special_keys(text));
+    let expected = normalized_input(&expected.contents());
+    let mut remaining = expected.as_str();
+    let mut has_text = false;
+    for row in composer.start..=usize::from(composer.end) {
+        let col = if row == composer.start {
+            composer.input_col
+        } else {
+            0
+        };
+        let line = composer
+            .screen
+            .rows(col, cols - col)
+            .nth(row)
+            .unwrap_or_default();
+        let line = normalized_input(&line);
+        if line.is_empty() {
+            continue;
+        }
+        has_text = true;
+        let Some(rest) = remaining.strip_prefix(&line) else {
+            return StartupInput::Different;
+        };
+        remaining = rest.trim_start();
+    }
+    if !has_text {
+        StartupInput::Empty
+    } else if remaining.is_empty() && !expected.is_empty() {
+        StartupInput::Matching
+    } else {
+        StartupInput::Different
+    }
+}
+
+fn drain_startup_enter<B: PtyBackend>(
+    enter: &mut PendingEnter,
+    sessions: &mut SessionManager<B>,
+    logger: &mut impl LogSink,
+    now: Instant,
+    input_waiting: &impl Fn(&str) -> bool,
+) -> bool {
+    let session = match sessions.get_mut(&enter.session_id) {
+        Ok(session) => session,
+        Err(error) => {
+            enter.stop_startup(logger, &format!("target session gone: {error}"));
+            return false;
+        }
+    };
+    if session.status() != &SessionStatus::Running {
+        enter.stop_startup(logger, "target session exited");
+        return false;
+    }
+    if session.last_input_time() != enter.input_at || input_waiting(&enter.session_id) {
+        enter.stop_startup(logger, "intervening input");
+        return false;
+    }
+    if !enter.startup.as_ref().unwrap().normal_finished {
+        if drain_normal_enter(enter, sessions, logger, now, input_waiting) {
+            return true;
+        }
+        let Some(startup) = enter.startup.as_mut() else {
+            return false;
+        };
+        startup.normal_finished = true;
+    }
+    let startup = enter.startup.as_ref().unwrap();
+    if now < startup.injected_at + STARTUP_CHECK_DELAYS[startup.checks] {
+        return true;
+    }
+    let session = sessions.get_mut(&enter.session_id).unwrap();
+    let reason = match startup_input(session, &enter.text) {
+        StartupInput::Different => {
+            enter.stop_startup(logger, "composer holds different text");
+            return false;
+        }
+        StartupInput::Unknown => "input composer not identifiable",
+        StartupInput::Empty => "composer empty; no evidence of pending instruction",
+        StartupInput::Matching
+            if session.idle_seconds_at(now) < STARTUP_OUTPUT_IDLE.as_secs_f64() =>
+        {
+            "matching input remains but session output is not idle for one second"
+        }
+        StartupInput::Matching => {
+            if let Err(error) = session.send_keys("[ENTER]") {
+                enter.stop_startup(logger, &format!("retry send error: {error}"));
+                return false;
+            }
+            enter.input_at = session.last_input_time();
+            let startup = enter.startup.as_mut().unwrap();
+            startup.retries += 1;
+            let retry = startup.retries;
+            enter.log(logger, format!("[STARTUP-ENTER-RETRY {retry}] exact startup instruction remains in idle composer"));
+            "final retry sent; submission remains unconfirmed"
+        }
+    };
+    let startup = enter.startup.as_mut().unwrap();
+    // Consume missed deadlines too: a stalled event loop must not send a burst.
+    while startup.checks < STARTUP_CHECK_DELAYS.len()
+        && now >= startup.injected_at + STARTUP_CHECK_DELAYS[startup.checks]
+    {
+        startup.checks += 1;
+    }
+    if startup.checks == STARTUP_CHECK_DELAYS.len() {
+        enter.log(logger, format!("[STARTUP-ENTER-GAVE-UP] {reason}"));
+        return false;
+    }
+    enter.log(logger, format!("[STARTUP-ENTER] re-check: {reason}"));
+    true
+}
+
 pub(crate) fn drain_delayed_enters<B: PtyBackend>(
     pending: &mut Vec<PendingEnter>,
     sessions: &mut SessionManager<B>,
@@ -253,103 +440,146 @@ pub(crate) fn drain_delayed_enters<B: PtyBackend>(
     input_waiting: impl Fn(&str) -> bool,
 ) {
     pending.retain_mut(|enter| {
-        if now < enter.fire_at {
-            return true;
+        if enter.startup.is_some() {
+            drain_startup_enter(enter, sessions, logger, now, &input_waiting)
+        } else {
+            drain_normal_enter(enter, sessions, logger, now, &input_waiting)
         }
-        let Ok(session) = sessions.get_mut(&enter.session_id) else {
-            if enter.quiet_since.is_none() {
-                enter.log(
-                    logger,
-                    "[NOTIFICATION-DROPPED] delayed Enter: target session gone".into(),
-                );
-            } else {
-                enter.give_up(logger, "target session gone");
-            }
-            return false;
-        };
-        let Some(quiet_since) = enter.quiet_since else {
-            // Preserve the existing first Enter, including its 100 ms delay.
-            // If ownership was already lost, never arm verification for it.
-            let owned =
-                session.last_input_time() == enter.input_at && !input_waiting(&enter.session_id);
-            if session.send_keys("[ENTER]").is_err() {
-                enter.log(
-                    logger,
-                    "[NOTIFICATION-DROPPED] delayed Enter: send failed".into(),
-                );
-                return false;
-            }
-            if !owned {
-                enter.give_up(logger, "input changed before initial Enter");
-                return false;
-            }
-            enter.input_at = session.last_input_time();
-            enter.quiet_since = Some(enter.input_at);
-            enter.fire_at = now + RETRY_DELAYS[0];
-            return true;
-        };
-        if session.status() != &SessionStatus::Running {
-            enter.give_up(logger, "target session exited");
-            return false;
-        }
-        if session.last_input_time() != enter.input_at || input_waiting(&enter.session_id) {
-            enter.give_up(logger, "intervening input");
-            return false;
-        }
-        if !input_matches(session, &enter.text)
-            && !(enter.pasted && paste_placeholder_pending(session))
-        {
-            // This includes successful submission: history is never sufficient
-            // evidence to send another Enter. Do not claim submission succeeded.
-            enter.log(
-                logger,
-                format!(
-                    "[ENTER-VERIFY] no matching input, stopping ({} retries)",
-                    enter.retries
-                ),
-            );
-            return false;
-        }
-        if enter.checks == RETRY_DELAYS.len() {
-            enter.give_up(logger, "matching input remains after final check");
-            return false;
-        }
-        // Reuse the existing output-idle clock. Activity consumes a check but
-        // does not send Enter. A late echo can settle before the next check;
-        // continual output cannot keep this queue entry alive indefinitely.
-        let quiet_for = now.saturating_duration_since(quiet_since).as_secs_f64();
-        if session.idle_seconds_at(now) >= quiet_for {
-            if session.send_keys("[ENTER]").is_err() {
-                enter.give_up(logger, "retry send failed");
-                return false;
-            }
-            enter.retries += 1;
-            enter.input_at = session.last_input_time();
-            enter.log(
-                logger,
-                format!(
-                    "[ENTER-RETRY {}] matching injected input is still pending",
-                    enter.retries
-                ),
-            );
-        }
-        enter.checks += 1;
-        enter.quiet_since = Some(now);
-        enter.fire_at = now
-            + RETRY_DELAYS
-                .get(enter.checks)
-                .copied()
-                .unwrap_or(Duration::from_secs(1));
-        true
     });
+}
+
+fn drain_normal_enter<B: PtyBackend>(
+    enter: &mut PendingEnter,
+    sessions: &mut SessionManager<B>,
+    logger: &mut impl LogSink,
+    now: Instant,
+    input_waiting: &impl Fn(&str) -> bool,
+) -> bool {
+    if now < enter.fire_at {
+        return true;
+    }
+    let Ok(session) = sessions.get_mut(&enter.session_id) else {
+        if enter.quiet_since.is_none() {
+            enter.log(
+                logger,
+                "[NOTIFICATION-DROPPED] delayed Enter: target session gone".into(),
+            );
+        } else {
+            enter.give_up(logger, "target session gone");
+        }
+        return false;
+    };
+    let Some(quiet_since) = enter.quiet_since else {
+        // Preserve the existing first Enter, including its 100 ms delay.
+        // If ownership was already lost, never arm verification for it.
+        let owned =
+            session.last_input_time() == enter.input_at && !input_waiting(&enter.session_id);
+        if let Err(error) = session.send_keys("[ENTER]") {
+            enter.log(
+                logger,
+                format!("[NOTIFICATION-DROPPED] delayed Enter: send error: {error}"),
+            );
+            if enter.startup.is_some() {
+                enter.stop_startup(logger, &format!("initial Enter send error: {error}"));
+            }
+            return false;
+        }
+        if !owned {
+            enter.give_up(logger, "input changed before initial Enter");
+            return false;
+        }
+        enter.input_at = session.last_input_time();
+        enter.quiet_since = Some(enter.input_at);
+        enter.fire_at = now + RETRY_DELAYS[0];
+        return true;
+    };
+    if session.status() != &SessionStatus::Running {
+        enter.give_up(logger, "target session exited");
+        return false;
+    }
+    if session.last_input_time() != enter.input_at || input_waiting(&enter.session_id) {
+        enter.give_up(logger, "intervening input");
+        return false;
+    }
+    // A long injection sent as a bracketed paste may show only Claude Code's
+    // "[Pasted text]" placeholder; that still counts as our input pending.
+    let placeholder = enter.pasted && paste_placeholder_pending(session);
+    let matching = if placeholder {
+        true
+    } else if enter.startup.is_some() {
+        match startup_input(session, &enter.text) {
+            StartupInput::Different => {
+                enter.stop_startup(logger, "composer holds different text");
+                return false;
+            }
+            StartupInput::Matching => true,
+            _ => false,
+        }
+    } else {
+        input_matches(session, &enter.text)
+    };
+    if !matching {
+        // This includes successful submission: history is never sufficient
+        // evidence to send another Enter. Do not claim submission succeeded.
+        enter.log(
+            logger,
+            format!(
+                "[ENTER-VERIFY] no matching input, stopping ({} retries)",
+                enter.retries
+            ),
+        );
+        return false;
+    }
+    if enter.checks == RETRY_DELAYS.len() {
+        enter.give_up(logger, "matching input remains after final check");
+        return false;
+    }
+    // Reuse the existing output-idle clock. Activity consumes a check but
+    // does not send Enter. A late echo can settle before the next check;
+    // continual output cannot keep this queue entry alive indefinitely.
+    let quiet_for = now.saturating_duration_since(quiet_since).as_secs_f64();
+    if session.idle_seconds_at(now) >= quiet_for {
+        if let Err(error) = session.send_keys("[ENTER]") {
+            enter.give_up(logger, &format!("retry send error: {error}"));
+            if enter.startup.is_some() {
+                enter.stop_startup(logger, &format!("normal retry send error: {error}"));
+            }
+            return false;
+        }
+        enter.retries += 1;
+        enter.input_at = session.last_input_time();
+        enter.log(
+            logger,
+            format!(
+                "[ENTER-RETRY {}] matching injected input is still pending",
+                enter.retries
+            ),
+        );
+    }
+    enter.checks += 1;
+    enter.quiet_since = Some(now);
+    enter.fire_at = now
+        + RETRY_DELAYS
+            .get(enter.checks)
+            .copied()
+            .unwrap_or(Duration::from_secs(1));
+    true
 }
 
 /// Stop STARTUP recovery when the shared completion signal or shutdown arrives.
 pub(crate) fn cancel_startup_enters(
-    _pending: &mut Vec<PendingEnter>,
-    _logger: &mut impl LogSink,
-    _reason: &str,
+    pending: &mut Vec<PendingEnter>,
+    logger: &mut impl LogSink,
+    reason: &str,
 ) {
+    pending.retain_mut(|enter| {
+        if enter.startup.is_some() {
+            enter.stop_startup(logger, reason);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 #[cfg(test)]
@@ -487,14 +717,27 @@ mod tests {
         let session = h.sessions.get_mut("target").unwrap();
         session.resize(50, 23).unwrap();
         session.backend_mut().io.queue_output(
-            format!("\x1b[2J\x1b[H{}\x1b[23;1H", screen.trim_end_matches('\n').replace('\n', "\r\n")).as_bytes(),
+            format!(
+                "\x1b[2J\x1b[H{}\x1b[23;1H",
+                screen.trim_end_matches('\n').replace('\n', "\r\n")
+            )
+            .as_bytes(),
         );
         session.pump().unwrap();
     }
 
     fn startup_logs(h: &Harness) -> String {
-        assert!(h.logger.0.iter().all(|event| event.direction == Direction::Meta));
-        h.logger.0.iter().map(|event| String::from_utf8_lossy(&event.data)).collect::<Vec<_>>().join("\n")
+        assert!(h
+            .logger
+            .0
+            .iter()
+            .all(|event| event.direction == Direction::Meta));
+        h.logger
+            .0
+            .iter()
+            .map(|event| String::from_utf8_lossy(&event.data))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -504,7 +747,15 @@ mod tests {
         // A wide composer holds the same instruction on one row.
         let session = h.sessions.get_mut("target").unwrap();
         session.resize(180, 23).unwrap();
-        session.inject_screen_data(format!("\x1b[2J\x1b[H{}\r\n❯ {}\r\n{}\x1b[23;1H", "─".repeat(180), STARTUP_TEXT, "─".repeat(180)).as_bytes());
+        session.inject_screen_data(
+            format!(
+                "\x1b[2J\x1b[H{}\r\n❯ {}\r\n{}\x1b[23;1H",
+                "─".repeat(180),
+                STARTUP_TEXT,
+                "─".repeat(180)
+            )
+            .as_bytes(),
+        );
         h.tick(4999);
         assert_eq!(h.backend().enters, 1);
         h.tick(5000);
@@ -519,7 +770,13 @@ mod tests {
         show_startup_screen(&mut h, STARTUP_SCREEN);
         let session = h.sessions.get("target").unwrap();
         assert_eq!(session.screen().size(), (50, 23));
-        assert_eq!(STARTUP_SCREEN.lines().filter(|line| line.starts_with("  ")).count(), 3);
+        assert_eq!(
+            STARTUP_SCREEN
+                .lines()
+                .filter(|line| line.starts_with("  "))
+                .count(),
+            3
+        );
         assert!(input_matches(session, STARTUP_TEXT));
         h.tick(5000);
         assert_eq!(h.backend().enters, 2);
@@ -535,19 +792,29 @@ mod tests {
         ] {
             let mut h = startup_harness();
             show_startup_screen(&mut h, &screen);
-            for ms in [5000, 15000, 30000] { h.tick(ms); }
+            for ms in [5000, 15000, 30000] {
+                h.tick(ms);
+            }
             assert_eq!(h.backend().enters, 1);
             assert!(h.pending.is_empty());
-            assert!(startup_logs(&h).contains("[STARTUP-ENTER] stopped: composer holds different text"));
+            assert!(
+                startup_logs(&h).contains("[STARTUP-ENTER] stopped: composer holds different text")
+            );
         }
     }
 
     #[test]
     fn startup_done_before_five_seconds_cancels_checks() {
         let mut h = startup_harness();
-        cancel_startup_enters(&mut h.pending, &mut h.logger, "startup-done signal received");
+        cancel_startup_enters(
+            &mut h.pending,
+            &mut h.logger,
+            "startup-done signal received",
+        );
         show_startup_screen(&mut h, STARTUP_SCREEN);
-        for ms in [5000, 15000, 30000] { h.tick(ms); }
+        for ms in [5000, 15000, 30000] {
+            h.tick(ms);
+        }
         assert_eq!(h.backend().enters, 1);
         assert!(h.pending.is_empty());
         assert!(startup_logs(&h).contains("[STARTUP-ENTER] stopped: startup-done signal received"));
@@ -557,7 +824,9 @@ mod tests {
     fn startup_submitted_empty_composer_never_retries() {
         let mut h = startup_harness();
         show_startup_screen(&mut h, "────────────────────\n❯ \n────────────────────");
-        for ms in [5000, 15000, 30000] { h.tick(ms); }
+        for ms in [5000, 15000, 30000] {
+            h.tick(ms);
+        }
         assert_eq!(h.backend().enters, 1);
         assert!(h.pending.is_empty());
         assert!(startup_logs(&h).contains("[STARTUP-ENTER-GAVE-UP] composer empty"));
