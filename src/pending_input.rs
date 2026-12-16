@@ -3,7 +3,7 @@
 use crate::injected_enter::PendingEnter;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use tttt_pty::{process_special_keys, PtyBackend, PtySession};
+use tttt_pty::{PtyBackend, PtySession};
 use tttt_scheduler::SchedulerEvent;
 
 const SCHED_CHUNK_BYTES: usize = 48;
@@ -99,14 +99,14 @@ impl PendingInput {
             }
         };
         if config.bytes == 0 {
-            // Explicit escape hatch: preserve the old send_keys/write path.
-            session.send_keys(&text)?;
+            // Explicit escape hatch: use one unpaced write.
+            session.send_injection(&text)?;
             enters.push(PendingEnter::new(session, &text, now.max(Instant::now())));
             return Ok(());
         }
         // Decode once, before splitting, so [ENTER], ^C and hex escapes cannot
         // be cut in half and accidentally typed literally.
-        let data = process_special_keys(&text);
+        let data = session.injection_bytes(&text);
         let chunk_end = chunk_len(&data, config.bytes);
         self.scheduler.push_back(SchedulerInput {
             text,
@@ -184,7 +184,7 @@ mod tests {
     use super::*;
     use crate::injected_enter::drain_delayed_enters;
     use tttt_log::MultiLogger;
-    use tttt_pty::{MockPty, SessionManager};
+    use tttt_pty::{process_special_keys, MockPty, SessionManager};
     use tttt_scheduler::{BusyPolicy, CronJob, Reminder};
 
     struct RecordingPty {
@@ -397,6 +397,47 @@ mod tests {
             session.backend().io.input_buf,
             process_special_keys(&format!("[ENTER][REMINDER: {text}]"))
         );
+    }
+
+    #[test]
+    fn scheduler_closes_paste_before_sending_submit_even_with_short_writes() {
+        for bytes in ["0", "7"] {
+            for (event, expected) in [
+                (cron("check\nagain"), "[CRON cron-1]: check\nagain"),
+                (reminder("check"), "[REMINDER: check]"),
+            ] {
+                let mut session = session();
+                session.inject_screen_data(b"\x1b[?2004h");
+                session.backend_mut().max_write = 3;
+                let mut input = PendingInput::default();
+                let mut enters = Vec::new();
+                let config = SchedulerInputConfig::parse(Some(bytes), None);
+                let mut now = Instant::now() + Duration::from_secs(1);
+                input
+                    .send_scheduler(&event, &mut session, config, &mut enters, now)
+                    .unwrap();
+                while !input.is_empty() {
+                    assert!(enters.is_empty());
+                    now += config.gap;
+                    input.drain(&mut session, &mut enters, now).unwrap();
+                }
+                let frame = format!("\r\x1b[200~{expected}\x1b[201~");
+                assert_eq!(session.backend().io.input_buf, frame.as_bytes());
+                assert_eq!(enters.len(), 1);
+                let mut sessions = SessionManager::new();
+                sessions.add_session(session).unwrap();
+                drain_delayed_enters(
+                    &mut enters,
+                    &mut sessions,
+                    &mut MultiLogger::new(),
+                    now + Duration::from_millis(100),
+                    |_| false,
+                );
+                let backend = sessions.get("target").unwrap().backend();
+                assert_eq!(backend.writes.last().unwrap(), b"\r");
+                assert_eq!(backend.io.input_buf, format!("{frame}\r").as_bytes());
+            }
+        }
     }
 
     #[test]

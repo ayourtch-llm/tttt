@@ -1166,7 +1166,7 @@ impl<B: PtyBackend> NotificationToolHandler<B> {
         {
             let mut mgr = self.sessions.lock().map_err(|e| McpError::Protocol(e.to_string()))?;
             let session = mgr.get_mut(session_id)?;
-            session.send_keys(clean)?;
+            session.send_injection(clean)?;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
         {
@@ -2521,6 +2521,29 @@ mod tests {
             String::from_utf8_lossy(&backend.input_buf)
         );
         assert_eq!(backend.input_buf, b"hello\r");
+    }
+
+    #[test]
+    fn self_inject_separates_multiline_paste_from_submit() {
+        let (mut handler, id) = make_notification_handler_with_session();
+        handler
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .inject_screen_data(b"\x1b[?2004h");
+        handler
+            .handle_tool_call(
+                "tttt_self_inject",
+                &json!({"session_id": id, "text": "first\nsecond\r\n"}),
+            )
+            .unwrap();
+        let sessions = handler.sessions.lock().unwrap();
+        assert_eq!(
+            sessions.get(&id).unwrap().backend().input_buf,
+            b"\x1b[200~first\nsecond\x1b[201~\r"
+        );
     }
 
     #[test]

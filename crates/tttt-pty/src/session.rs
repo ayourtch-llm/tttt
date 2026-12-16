@@ -195,6 +195,31 @@ impl<B: PtyBackend> PtySession<B> {
         self.backend.write(&data)
     }
 
+    /// Encode auto-submitted text. A fast run of ordinary keystrokes can make
+    /// a TUI treat even the subsequent Enter as a pasted newline. Give it an
+    /// explicit paste boundary when requested, leaving the submit key separate.
+    pub fn injection_bytes(&self, text: &str) -> Vec<u8> {
+        if !self.screen.screen().bracketed_paste() {
+            return process_special_keys(text);
+        }
+        let data = process_special_keys(&text.replace("\r\n", "\n"));
+
+        // Scheduler messages start with a real Enter. Preserve key macros,
+        // binary escapes and already-framed pastes as raw keystrokes.
+        let (prefix, body) = data.split_at(usize::from(text.starts_with("[ENTER]")));
+        if body.is_empty()
+            || std::str::from_utf8(body).is_err()
+            || body.iter().any(|b| b.is_ascii_control() && *b != b'\n')
+        {
+            return data;
+        }
+        [prefix, b"\x1b[200~", body, b"\x1b[201~"].concat()
+    }
+
+    pub fn send_injection(&mut self, text: &str) -> Result<()> {
+        self.send_raw(&self.injection_bytes(text))
+    }
+
     /// Send raw bytes to the PTY without special key processing.
     pub fn send_raw(&mut self, data: &[u8]) -> Result<()> {
         if self.status != SessionStatus::Running {
@@ -421,6 +446,30 @@ mod tests {
         let old_json = r#"{"id":"x","command":"sh","status":"Running","cols":80,"rows":24}"#;
         let meta: SessionMetadata = serde_json::from_str(old_json).unwrap();
         assert_eq!(meta.working_dir, None);
+    }
+
+    #[test]
+    fn injection_respects_paste_mode_and_preserves_key_macros() {
+        let mut session = make_session();
+        session.inject_screen_data(b"\x1b[?2004h");
+        assert_eq!(session.injection_bytes("hello"), b"\x1b[200~hello\x1b[201~");
+        assert_eq!(
+            session.injection_bytes("first\r\nsecond"),
+            b"\x1b[200~first\nsecond\x1b[201~"
+        );
+        for keys in [
+            "^C",
+            "[UP]",
+            "[PASTE_START]text[PASTE_END]",
+            "a[ENTER]b",
+            "\\xff",
+        ] {
+            assert_eq!(session.injection_bytes(keys), process_special_keys(keys));
+        }
+        session.send_keys("raw[ENTER]").unwrap();
+        assert_eq!(session.backend().input_buf, b"raw\r");
+        session.inject_screen_data(b"\x1b[?2004l");
+        assert_eq!(session.injection_bytes("hello"), b"hello");
     }
 
     #[test]

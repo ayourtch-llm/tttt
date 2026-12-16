@@ -1899,6 +1899,10 @@ impl App {
                     self.queue_injection(&target_id, &text);
                 }
             }
+            // The next notification can become eligible on the same tick as
+            // the previous submit. Finish that submit before writing more text.
+            self.drain_pending_delayed_enters();
+
             // Drain one queued injection per tick with pacing (100ms between injections)
             // to avoid garbling the user's in-progress typing.
             const INJECTION_PACE_MS: u64 = 100;
@@ -1909,10 +1913,9 @@ impl App {
                     if let Some((target_id, text)) = self.pending_injection_queue.pop_front() {
                         let mut mgr = self.sessions.lock().unwrap();
                         let pending = if let Ok(session) = mgr.get_mut(&target_id) {
-                            // Send text via send_keys (without auto-appending Enter).
                             // Strip trailing \r/\n — a delayed [ENTER] will be queued below.
                             let clean = text.trim_end_matches(|c| c == '\r' || c == '\n');
-                            session.send_keys(clean).ok().map(|()| {
+                            session.send_injection(clean).ok().map(|()| {
                                 PendingEnter::new(session, clean, Instant::now())
                             })
                         } else {
@@ -1948,7 +1951,6 @@ impl App {
             for event in events { self.handle_scheduler_event(event); }
             self.drain_deferred_scheduler_events();
             self.drain_context_refresh_requests();
-            self.drain_pending_delayed_enters();
         }
 
         // Capture last screen content from root session for diagnostics
@@ -3101,7 +3103,7 @@ impl App {
         let pending = {
             let mut mgr = self.sessions.lock().unwrap();
             mgr.get_mut(&session_id).ok().and_then(|session| {
-                session.send_keys(text).ok().map(|()| {
+                session.send_injection(text).ok().map(|()| {
                     PendingEnter::new(session, text, Instant::now())
                 })
             })
