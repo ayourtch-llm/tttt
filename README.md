@@ -84,6 +84,12 @@ All keybindings use a prefix key: **`Ctrl+\`** (like tmux's `Ctrl+b`).
 | `Ctrl+\` then `?` | Show help |
 | `Ctrl+\` then `Ctrl+\` | Send literal `Ctrl+\` to the terminal |
 
+### Mouse controls
+
+Apps that enable mouse tracking receive clicks and scrolling in the focused pane, plus drags or pointer movement when requested. Click another pane once to focus it. Sidebar clicks stay in tttt.
+
+For apps without mouse tracking, drag to select and copy text or use the wheel to scroll through history. Hold **Shift** to use these controls while an app is tracking the mouse. Some terminals handle Shift themselves for native selection.
+
 ### Remote Monitoring
 - **`tttt attach`** — Connect from another terminal (or phone via SSH) to watch the AI work in real-time
 - **Virtual screen rendering** — Attach uses a virtual vt100 screen to absorb rapid updates, only rendering the final state

@@ -74,8 +74,12 @@ pub(crate) struct PendingInput {
 }
 
 impl PendingInput {
+    pub(crate) fn scheduler_pending(&self) -> bool {
+        !self.scheduler.is_empty()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.user.is_empty() && self.scheduler.is_empty()
+        self.user.is_empty() && !self.scheduler_pending()
     }
 
     /// Called only after the existing input-idle and Wait/Drop checks, for both

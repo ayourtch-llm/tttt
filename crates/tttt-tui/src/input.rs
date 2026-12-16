@@ -48,6 +48,7 @@ pub enum MouseButton {
     Left,
     Middle,
     Right,
+    Other(u8),
 }
 
 /// Modifier keys held during a mouse event (decoded from SGR Pb bits).
@@ -120,16 +121,8 @@ pub enum InputEvent {
     CreateTerminal,
     /// Live reload: save state and execv the new binary.
     Reload,
-    /// Mouse button pressed at (col, row) — 0-indexed.
-    MousePress { button: MouseButton, modifiers: MouseModifiers, col: u16, row: u16 },
-    /// Mouse dragged to (col, row) while button held — 0-indexed.
-    MouseDrag { button: MouseButton, col: u16, row: u16 },
-    /// Mouse button released at (col, row) — 0-indexed.
-    MouseRelease { col: u16, row: u16 },
-    /// Scroll wheel up at (col, row) — 0-indexed.
-    ScrollUp { col: u16, row: u16 },
-    /// Scroll wheel down at (col, row) — 0-indexed.
-    ScrollDown { col: u16, row: u16 },
+    /// Full SGR report, including modifiers and the released button.
+    Mouse(crate::MouseEvent),
     /// Show the "press Ctrl+\\ then q to detach" hint in the status line.
     ShowCtrlCHint,
     /// Force a full repaint of the host terminal (clears ratatui's previous-frame
@@ -167,45 +160,12 @@ pub fn parse_sgr_mouse(bytes: &[u8]) -> Option<(InputEvent, usize)> {
     let col = px.saturating_sub(1);
     let row = py.saturating_sub(1);
 
-    // Decode button and event type
-    let is_release = terminator == b'm';
-    let is_motion = pb & 32 != 0;
-    let button_bits = pb & 0b11;
-    // Bit 6 (value 64) signals a scroll event
-    let is_scroll = pb & 64 != 0;
-
-    let event = if is_scroll {
-        // button_bits: 0 = scroll up, 1 = scroll down
-        if button_bits == 0 {
-            InputEvent::ScrollUp { col, row }
-        } else {
-            InputEvent::ScrollDown { col, row }
-        }
-    } else if is_release {
-        InputEvent::MouseRelease { col, row }
-    } else if is_motion {
-        let button = match button_bits {
-            0 => MouseButton::Left,
-            1 => MouseButton::Middle,
-            2 => MouseButton::Right,
-            _ => MouseButton::Left,
-        };
-        InputEvent::MouseDrag { button, col, row }
-    } else {
-        let button = match button_bits {
-            0 => MouseButton::Left,
-            1 => MouseButton::Middle,
-            2 => MouseButton::Right,
-            _ => MouseButton::Left,
-        };
-        InputEvent::MousePress {
-            button,
-            modifiers: MouseModifiers::from_pb(pb),
-            col,
-            row,
-        }
-    };
-
+    let event = InputEvent::Mouse(crate::MouseEvent {
+        code: pb.try_into().ok()?,
+        release: terminator == b'm',
+        col,
+        row,
+    });
     Some((event, consumed))
 }
 
@@ -704,20 +664,21 @@ mod tests {
 
     // --- SGR mouse parsing tests ---
 
+    fn mouse(code: u8, release: bool, col: u16, row: u16) -> InputEvent {
+        InputEvent::Mouse(crate::MouseEvent {
+            code,
+            release,
+            col,
+            row,
+        })
+    }
+
     #[test]
     fn test_parse_sgr_mouse_left_press() {
         let bytes = b"\x1b[<0;10;5M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(
-            event,
-            InputEvent::MousePress {
-                button: MouseButton::Left,
-                modifiers: MouseModifiers::default(),
-                col: 9,
-                row: 4
-            }
-        );
+        assert_eq!(event, mouse(0, false, 9, 4));
     }
 
     #[test]
@@ -725,7 +686,7 @@ mod tests {
         let bytes = b"\x1b[<0;10;5m";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(event, InputEvent::MouseRelease { col: 9, row: 4 });
+        assert_eq!(event, mouse(0, true, 9, 4));
     }
 
     #[test]
@@ -733,14 +694,7 @@ mod tests {
         let bytes = b"\x1b[<32;15;5M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(
-            event,
-            InputEvent::MouseDrag {
-                button: MouseButton::Left,
-                col: 14,
-                row: 4
-            }
-        );
+        assert_eq!(event, mouse(32, false, 14, 4));
     }
 
     #[test]
@@ -748,7 +702,7 @@ mod tests {
         let bytes = b"\x1b[<64;10;5M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(event, InputEvent::ScrollUp { col: 9, row: 4 });
+        assert_eq!(event, mouse(64, false, 9, 4));
     }
 
     #[test]
@@ -756,7 +710,7 @@ mod tests {
         let bytes = b"\x1b[<65;10;5M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(event, InputEvent::ScrollDown { col: 9, row: 4 });
+        assert_eq!(event, mouse(65, false, 9, 4));
     }
 
     #[test]
@@ -764,15 +718,7 @@ mod tests {
         let bytes = b"\x1b[<2;5;3M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(
-            event,
-            InputEvent::MousePress {
-                button: MouseButton::Right,
-                modifiers: MouseModifiers::default(),
-                col: 4,
-                row: 2
-            }
-        );
+        assert_eq!(event, mouse(2, false, 4, 2));
     }
 
     #[test]
@@ -780,15 +726,7 @@ mod tests {
         let bytes = b"\x1b[<1;3;7M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(
-            event,
-            InputEvent::MousePress {
-                button: MouseButton::Middle,
-                modifiers: MouseModifiers::default(),
-                col: 2,
-                row: 6
-            }
-        );
+        assert_eq!(event, mouse(1, false, 2, 6));
     }
 
     #[test]
@@ -808,15 +746,7 @@ mod tests {
         let bytes = b"\x1b[<0;200;100M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(
-            event,
-            InputEvent::MousePress {
-                button: MouseButton::Left,
-                modifiers: MouseModifiers::default(),
-                col: 199,
-                row: 99
-            }
-        );
+        assert_eq!(event, mouse(0, false, 199, 99));
     }
 
     #[test]
@@ -825,15 +755,7 @@ mod tests {
         let bytes = b"\x1b[<0;0;0M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        assert_eq!(
-            event,
-            InputEvent::MousePress {
-                button: MouseButton::Left,
-                modifiers: MouseModifiers::default(),
-                col: 0,
-                row: 0
-            }
-        );
+        assert_eq!(event, mouse(0, false, 0, 0));
     }
 
     // --- Modifier decoding tests ---
@@ -870,16 +792,7 @@ mod tests {
         let bytes = b"\x1b[<16;7;3M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        let expected_mods = MouseModifiers { ctrl: true, shift: false, alt: false };
-        assert_eq!(
-            event,
-            InputEvent::MousePress {
-                button: MouseButton::Left,
-                modifiers: expected_mods,
-                col: 6,
-                row: 2,
-            }
-        );
+        assert_eq!(event, mouse(16, false, 6, 2));
     }
 
     #[test]
@@ -888,11 +801,12 @@ mod tests {
         let bytes = b"\x1b[<18;1;1M";
         let (event, consumed) = parse_sgr_mouse(bytes).unwrap();
         assert_eq!(consumed, bytes.len());
-        if let InputEvent::MousePress { button, modifiers, .. } = event {
-            assert_eq!(button, MouseButton::Right);
+        if let InputEvent::Mouse(report) = event {
+            let modifiers = report.modifiers();
+            assert_eq!(report.button(), MouseButton::Right);
             assert!(modifiers.ctrl);
         } else {
-            panic!("expected MousePress, got {event:?}");
+            panic!("expected a mouse report, got {event:?}");
         }
     }
 
@@ -900,12 +814,13 @@ mod tests {
     fn test_parse_sgr_mouse_no_modifiers_when_pb_zero() {
         let bytes = b"\x1b[<0;5;5M";
         let (event, _) = parse_sgr_mouse(bytes).unwrap();
-        if let InputEvent::MousePress { modifiers, .. } = event {
+        if let InputEvent::Mouse(report) = event {
+            let modifiers = report.modifiers();
             assert!(!modifiers.ctrl);
             assert!(!modifiers.shift);
             assert!(!modifiers.alt);
         } else {
-            panic!("expected MousePress");
+            panic!("expected a mouse report");
         }
     }
 
@@ -915,36 +830,28 @@ mod tests {
     fn test_process_mouse_press() {
         let mut p = parser();
         let events = p.process(&input(b"\x1b[<0;10;5M"));
-        assert_eq!(
-            events,
-            vec![InputEvent::MousePress {
-                button: MouseButton::Left,
-                modifiers: MouseModifiers::default(),
-                col: 9,
-                row: 4
-            }]
-        );
+        assert_eq!(events, vec![mouse(0, false, 9, 4)]);
     }
 
     #[test]
     fn test_process_mouse_release() {
         let mut p = parser();
         let events = p.process(&input(b"\x1b[<0;10;5m"));
-        assert_eq!(events, vec![InputEvent::MouseRelease { col: 9, row: 4 }]);
+        assert_eq!(events, vec![mouse(0, true, 9, 4)]);
     }
 
     #[test]
     fn test_process_scroll_up() {
         let mut p = parser();
         let events = p.process(&input(b"\x1b[<64;5;3M"));
-        assert_eq!(events, vec![InputEvent::ScrollUp { col: 4, row: 2 }]);
+        assert_eq!(events, vec![mouse(64, false, 4, 2)]);
     }
 
     #[test]
     fn test_process_scroll_down() {
         let mut p = parser();
         let events = p.process(&input(b"\x1b[<65;5;3M"));
-        assert_eq!(events, vec![InputEvent::ScrollDown { col: 4, row: 2 }]);
+        assert_eq!(events, vec![mouse(65, false, 4, 2)]);
     }
 
     #[test]
@@ -959,12 +866,7 @@ mod tests {
             events,
             vec![
                 InputEvent::PassThrough(b"hi".to_vec()),
-                InputEvent::MousePress {
-                    button: MouseButton::Left,
-                    modifiers: MouseModifiers::default(),
-                    col: 9,
-                    row: 4
-                },
+                mouse(0, false, 9, 4),
                 InputEvent::PassThrough(b"bye".to_vec()),
             ]
         );
@@ -981,15 +883,7 @@ mod tests {
 
         // Second call: send the remainder
         let events2 = p.process(&input(b"5M"));
-        assert_eq!(
-            events2,
-            vec![InputEvent::MousePress {
-                button: MouseButton::Left,
-                modifiers: MouseModifiers::default(),
-                col: 9,
-                row: 4
-            }]
-        );
+        assert_eq!(events2, vec![mouse(0, false, 9, 4)]);
     }
 
     #[test]
@@ -998,22 +892,7 @@ mod tests {
         let mut bytes = b"\x1b[<0;1;1M".to_vec();
         bytes.extend_from_slice(b"\x1b[<32;2;1M");
         let events = p.process(&input(&bytes));
-        assert_eq!(
-            events,
-            vec![
-                InputEvent::MousePress {
-                    button: MouseButton::Left,
-                    modifiers: MouseModifiers::default(),
-                    col: 0,
-                    row: 0
-                },
-                InputEvent::MouseDrag {
-                    button: MouseButton::Left,
-                    col: 1,
-                    row: 0
-                },
-            ]
-        );
+        assert_eq!(events, vec![mouse(0, false, 0, 0), mouse(32, false, 1, 0),]);
     }
 
     // --- CtrlCTracker tests ---

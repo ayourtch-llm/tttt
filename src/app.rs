@@ -28,7 +28,7 @@ use tttt_pty::{AnyPty, PtySession, RealPty, SessionManager, SessionStatus};
 use tttt_scheduler::{Scheduler, SchedulerEvent};
 use std::os::unix::net::UnixListener;
 use tttt_tui::{
-    protocol, InputEvent, InputParser, RawInput,
+    protocol, InputEvent, InputParser, MouseButton, MouseEvent, MouseKind, RawInput,
     ViewerClient, PtyWidget, SidebarWidget,
 };
 
@@ -113,12 +113,7 @@ enum InputAction {
     Detach,
     /// Send the raw prefix key byte to the active session.
     PrefixEscape,
-    /// Mouse events — handled directly, no further mapping needed.
-    MousePress { button: tttt_tui::MouseButton, modifiers: tttt_tui::MouseModifiers, col: u16, row: u16 },
-    MouseDrag { button: tttt_tui::MouseButton, col: u16, row: u16 },
-    MouseRelease { col: u16, row: u16 },
-    ScrollUp { col: u16, row: u16 },
-    ScrollDown { col: u16, row: u16 },
+    Mouse(MouseEvent),
     /// Show the Ctrl+C escape hint in the status line.
     ShowCtrlCHint,
     /// Force a full repaint of the host terminal (recovery from corrupted display).
@@ -142,11 +137,7 @@ fn decide_input_action(event: tttt_tui::InputEvent) -> InputAction {
         tttt_tui::InputEvent::Reload              => InputAction::Reload,
         tttt_tui::InputEvent::Detach              => InputAction::Detach,
         tttt_tui::InputEvent::PrefixEscape        => InputAction::PrefixEscape,
-        tttt_tui::InputEvent::MousePress { button, modifiers, col, row } => InputAction::MousePress { button, modifiers, col, row },
-        tttt_tui::InputEvent::MouseDrag { button, col, row } => InputAction::MouseDrag { button, col, row },
-        tttt_tui::InputEvent::MouseRelease { col, row } => InputAction::MouseRelease { col, row },
-        tttt_tui::InputEvent::ScrollUp { col, row } => InputAction::ScrollUp { col, row },
-        tttt_tui::InputEvent::ScrollDown { col, row } => InputAction::ScrollDown { col, row },
+        InputEvent::Mouse(mouse) => InputAction::Mouse(mouse),
         tttt_tui::InputEvent::ShowCtrlCHint => InputAction::ShowCtrlCHint,
         tttt_tui::InputEvent::Redraw => InputAction::Redraw,
         tttt_tui::InputEvent::DumpDiagnostics => InputAction::DumpDiagnostics,
@@ -680,6 +671,8 @@ pub struct App {
     server_start_time: Instant,
     /// When true, render_frame() will draw a help overlay popup.
     showing_help: bool,
+    /// Session and button that received the initial press.
+    mouse_capture: Option<(String, MouseButton)>,
     /// Active text selection (None when not selecting)
     selection: Option<tttt_tui::Selection>,
     /// Current scroll offset during selection drag or manual scroll (0 = live view)
@@ -843,6 +836,7 @@ impl App {
             restart_root_requested: false,
             server_start_time: Instant::now(),
             showing_help: false,
+            mouse_capture: None,
             selection: None,
             scroll_offset: 0,
             selection_scroll_base: 0,
@@ -2025,6 +2019,255 @@ impl App {
         }
     }
 
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> Result<(), Box<dyn std::error::Error>> {
+        let kind = mouse.kind();
+        let continuing = matches!(kind, MouseKind::Drag | MouseKind::Release);
+        let captured = self.mouse_capture.as_ref().is_some_and(|(id, button)| {
+            Some(id) == self.active_session.as_ref() && *button == mouse.button()
+        });
+        if kind == MouseKind::Press || (kind == MouseKind::Release && captured) {
+            self.mouse_capture = None;
+        }
+        // A click used for focus or sidebar navigation must never leak its
+        // drag or release into the newly focused application.
+        if continuing && !captured && self.selection.is_none() {
+            return Ok(());
+        }
+
+        // Most applications do not request hover. Avoid layout work on every
+        // motion, and never splice passive motion into a paced paste.
+        if kind == MouseKind::Move {
+            let Some(id) = self.active_session.as_ref() else {
+                return Ok(());
+            };
+            if self
+                .pending_input
+                .get(id)
+                .is_some_and(PendingInput::scheduler_pending)
+            {
+                return Ok(());
+            }
+            let sessions = self.sessions.lock().unwrap();
+            let Ok(session) = sessions.get(id) else {
+                return Ok(());
+            };
+            if session.screen().screen().mouse_protocol_mode()
+                != vt100::MouseProtocolMode::AnyMotion
+            {
+                return Ok(());
+            }
+        }
+
+        let ids = compute_render_session_ids(
+            self.active_session.as_deref(),
+            &self.visible_sessions,
+            &self.session_order,
+        );
+        let layout = compute_pane_layout(
+            self.screen_cols,
+            self.screen_rows,
+            self.config.sidebar_width,
+            ids.len(),
+        );
+        let point = (mouse.col, mouse.row).into();
+        if kind == MouseKind::Press && mouse.button() == MouseButton::Left {
+            if layout.sidebar.contains(point) {
+                if let Some(index) = mouse.row.checked_sub(2) {
+                    if let Some(target) = self.session_order.get(usize::from(index)).cloned() {
+                        if mouse.modifiers().ctrl {
+                            self.visible_sessions =
+                                toggle_session_visibility(&self.visible_sessions, &target);
+                            self.apply_pane_resize();
+                            self.server_render_dirty = true;
+                        } else {
+                            self.switch_to_session(&target)?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(index) = layout
+                .pane_rects
+                .iter()
+                .position(|rect| rect.contains(point))
+            {
+                if self.active_session.as_ref() != Some(&ids[index]) {
+                    return self.switch_to_session(&ids[index]);
+                }
+            }
+        }
+
+        let Some(id) = self.active_session.as_ref() else {
+            return Ok(());
+        };
+        let Some(index) = ids.iter().position(|sid| sid == id) else {
+            return Ok(());
+        };
+        let Some(rect) = layout.pane_rects.get(index) else {
+            return Ok(());
+        };
+        if !continuing && !rect.contains(point) {
+            return Ok(());
+        }
+        let (mode, encoding, rows, cols, cursor_row) = {
+            let sessions = self.sessions.lock().unwrap();
+            let Ok(session) = sessions.get(id) else {
+                return Ok(());
+            };
+            let screen = session.screen().screen();
+            let (rows, cols) = screen.size();
+            (
+                screen.mouse_protocol_mode(),
+                screen.mouse_protocol_encoding(),
+                rows,
+                cols,
+                screen.cursor_position().0,
+            )
+        };
+        let width = rect.width.min(cols);
+        let height = rect.height.min(rows);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let col = mouse.col.saturating_sub(rect.x);
+        let row = mouse.row.saturating_sub(rect.y);
+        if !continuing && (col >= width || row >= height) {
+            return Ok(());
+        }
+        // Keep a drag attached to its pane even when released over the sidebar.
+        let col = col.min(width - 1);
+        let row = row.min(height - 1);
+        let offset = compute_pane_row_offset(
+            rows,
+            rect.height,
+            if self.scroll_offset == 0 {
+                cursor_row
+            } else {
+                0
+            },
+        );
+        let app_owns_event = if continuing {
+            captured
+        } else {
+            !mouse.modifiers().shift && self.selection.is_none() && self.scroll_offset == 0
+        };
+        if app_owns_event && mode != vt100::MouseProtocolMode::None {
+            if let Some(bytes) = mouse.encode(mode, encoding, col, row + offset) {
+                let id = id.clone();
+                if kind == MouseKind::Press {
+                    self.mouse_capture = Some((id.clone(), mouse.button()));
+                }
+                self.queue_user_input(&id, &bytes);
+            }
+            return Ok(());
+        }
+
+        self.handle_local_mouse(MouseEvent { col, row, ..mouse }, height, offset);
+        Ok(())
+    }
+
+    /// Selection uses PTY rows, while edge scrolling uses the visible pane.
+    fn handle_local_mouse(&mut self, mouse: MouseEvent, height: u16, offset: u16) {
+        let Some(id) = self.active_session.as_ref() else {
+            return;
+        };
+        let (col, row) = (mouse.col, mouse.row);
+        match mouse.kind() {
+            MouseKind::Press if mouse.button() == MouseButton::Left => {
+                self.selection = Some(tttt_tui::Selection::new(row + offset, col));
+                self.selection_scroll_base = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|s| s.max_scroll_offset())
+                    .unwrap_or(0);
+                self.server_render_dirty = true;
+            }
+            MouseKind::Drag if mouse.button() == MouseButton::Left => {
+                if let Some(ref mut sel) = self.selection {
+                    sel.update(row + offset, col);
+                    if row == 0 {
+                        let max = self
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .get(id)
+                            .map(|s| s.max_scroll_offset())
+                            .unwrap_or(0);
+                        if self.scroll_offset < max {
+                            self.scroll_offset += 1;
+                            sel.anchor.0 = sel.anchor.0.saturating_add(1);
+                        }
+                    } else if row == height - 1 && self.scroll_offset > 0 {
+                        self.scroll_offset -= 1;
+                        sel.anchor.0 = sel.anchor.0.saturating_sub(1);
+                    }
+                    self.server_render_dirty = true;
+                }
+            }
+            MouseKind::Release if mouse.button() == MouseButton::Left => {
+                if let Some(ref mut sel) = self.selection {
+                    sel.update(row + offset, col);
+                    if !sel.is_empty() {
+                        let text = {
+                            let mgr = self.sessions.lock().unwrap();
+                            let Ok(session) = mgr.get(id) else { return };
+                            let mut screen = session.screen().screen().clone();
+                            screen.set_scrollback(compute_selection_scroll_compensation(
+                                self.selection_scroll_base,
+                                session.max_scroll_offset(),
+                                self.scroll_offset,
+                            ));
+                            sel.extract_text(&screen)
+                        };
+                        if !text.is_empty()
+                            && matches!(
+                                copy_to_clipboard(&text),
+                                ClipboardResult::TmuxPassthroughDisabled
+                            )
+                        {
+                            self.ctrl_c_hint_until =
+                                Some(Instant::now() + std::time::Duration::from_secs(5));
+                            self.ctrl_c_hint_message = Some(
+                                "Copy failed: run `tmux set -g allow-passthrough on`".to_string(),
+                            );
+                        }
+                    }
+
+                    // Reset scroll offset to live view
+                    self.scroll_offset = 0;
+
+                    // Clear selection
+                    self.selection = None;
+                    self.server_render_dirty = true;
+                }
+            }
+            MouseKind::Wheel(0) => {
+                // Scroll into history — local offset only, applied at render time
+                let max = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|s| s.max_scroll_offset())
+                    .unwrap_or(0);
+                if self.scroll_offset < max {
+                    self.scroll_offset = (self.scroll_offset + 3).min(max);
+                    self.server_render_dirty = true;
+                }
+            }
+            MouseKind::Wheel(1) => {
+                // Scroll toward live view — local offset only
+                if self.scroll_offset > 0 {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(3);
+                    self.server_render_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_input_event(&mut self, event: InputEvent) -> Result<bool, Box<dyn std::error::Error>> {
         match decide_input_action(event) {
             InputAction::SendToSession(data) => {
@@ -2062,182 +2305,7 @@ impl App {
                 self.reload_requested = true;
                 return Ok(false);
             }
-            InputAction::MousePress { button, modifiers, col, row } => {
-                if matches!(button, tttt_tui::MouseButton::Left) {
-                    let sidebar_width = self.config.sidebar_width;
-                    let pane_width = self.screen_cols.saturating_sub(sidebar_width);
-                    if col < pane_width {
-                        // Click in the PTY pane area. In split view, hit-test
-                        // the click against each pane's rect: if it landed on a
-                        // non-active pane, switch focus to it instead of
-                        // starting a selection.
-                        let render_ids = compute_render_session_ids(
-                            self.active_session.as_deref(),
-                            &self.visible_sessions,
-                            &self.session_order,
-                        );
-                        let mut focus_switched = false;
-                        if render_ids.len() > 1 {
-                            let layout = compute_pane_layout(
-                                self.screen_cols,
-                                self.screen_rows,
-                                sidebar_width,
-                                render_ids.len(),
-                            );
-                            if let Some(idx) = layout.pane_rects.iter().position(|r| {
-                                col >= r.x
-                                    && col < r.x.saturating_add(r.width)
-                                    && row >= r.y
-                                    && row < r.y.saturating_add(r.height)
-                            }) {
-                                if let Some(hit_id) = render_ids.get(idx).cloned() {
-                                    if Some(hit_id.as_str()) != self.active_session.as_deref() {
-                                        self.switch_to_session(&hit_id)?;
-                                        focus_switched = true;
-                                    }
-                                }
-                            }
-                        }
-                        if !focus_switched {
-                            // Active pane (or single-pane): start selection.
-                            self.selection = Some(tttt_tui::Selection::new(row, col));
-                            self.scroll_offset = 0; // Start from live view
-                            // Snapshot scrollback count to detect new output during selection
-                            self.selection_scroll_base = self.active_session.as_ref()
-                                .and_then(|id| {
-                                    let mgr = self.sessions.lock().unwrap();
-                                    mgr.get(id).ok().map(|s| s.max_scroll_offset())
-                                })
-                                .unwrap_or(0);
-                            self.server_render_dirty = true;
-                        }
-                    } else if row >= 2 {
-                        // Click in sidebar
-                        // Sessions start at row 2 (after header + separator)
-                        let session_idx = (row - 2) as usize;
-                        if session_idx < self.session_order.len() {
-                            let target = self.session_order[session_idx].clone();
-                            if modifiers.ctrl {
-                                // Ctrl-click toggles the session's sticky bit.
-                                // For the currently-active session this means it
-                                // will remain visible after the user switches
-                                // active away.
-                                self.visible_sessions = toggle_session_visibility(
-                                    &self.visible_sessions,
-                                    &target,
-                                );
-                                self.apply_pane_resize();
-                                self.server_render_dirty = true;
-                            } else {
-                                // Plain click switches the active session. The
-                                // render set may shrink/grow if the previously-
-                                // active session was not pinned, so recompute
-                                // PTY sizes to match.
-                                self.switch_to_session(&target)?;
-                            }
-                        }
-                    }
-                }
-            }
-            InputAction::MouseDrag { button, col, row } => {
-                if matches!(button, tttt_tui::MouseButton::Left) {
-                    if let Some(ref mut sel) = self.selection {
-                        // Clamp to PTY pane bounds
-                        let sidebar_width = self.config.sidebar_width;
-                        let pane_width = self.screen_cols.saturating_sub(sidebar_width);
-                        let clamped_col = col.min(pane_width.saturating_sub(1));
-                        sel.update(row, clamped_col);
-
-                        // Auto-scroll when dragging at top or bottom edge
-                        let (_pty_cols, pty_rows) = self.pty_dims;
-                        if row == 0 {
-                            // Scroll up (into history) — only update local offset,
-                            // render_frame() applies it on a cloned screen
-                            let max = self.active_session.as_ref().and_then(|id| {
-                                let mgr = self.sessions.lock().unwrap();
-                                mgr.get(id).ok().map(|s| s.max_scroll_offset())
-                            }).unwrap_or(0);
-                            if self.scroll_offset < max {
-                                self.scroll_offset += 1;
-                                // Shift anchor down to keep it pointing at the same content
-                                sel.anchor.0 = sel.anchor.0.saturating_add(1);
-                            }
-                        } else if row >= pty_rows.saturating_sub(1) && self.scroll_offset > 0 {
-                            // Scroll down (toward live view)
-                            self.scroll_offset -= 1;
-                            // Shift anchor up
-                            sel.anchor.0 = sel.anchor.0.saturating_sub(1);
-                        }
-
-                        self.server_render_dirty = true;
-                    }
-                }
-            }
-            InputAction::MouseRelease { col, row } => {
-                if let Some(ref mut sel) = self.selection {
-                    // Final update
-                    let sidebar_width = self.config.sidebar_width;
-                    let pane_width = self.screen_cols.saturating_sub(sidebar_width);
-                    let clamped_col = col.min(pane_width.saturating_sub(1));
-                    sel.update(row, clamped_col);
-
-                    // Extract text from active session's screen (with scroll compensation)
-                    if !sel.is_empty() {
-                        if let Some(ref id) = self.active_session {
-                            let mgr = self.sessions.lock().unwrap();
-                            if let Ok(session) = mgr.get(id) {
-                                let mut screen = session.screen().screen().clone();
-                                let effective_scroll = compute_selection_scroll_compensation(
-                                    self.selection_scroll_base,
-                                    session.max_scroll_offset(),
-                                    self.scroll_offset,
-                                );
-                                if effective_scroll > 0 {
-                                    screen.set_scrollback(effective_scroll);
-                                }
-                                let text = sel.extract_text(&screen);
-                                drop(mgr);
-                                if !text.is_empty() {
-                                    match copy_to_clipboard(&text) {
-                                        ClipboardResult::TmuxPassthroughDisabled => {
-                                            self.ctrl_c_hint_until = Some(Instant::now() + std::time::Duration::from_secs(5));
-                                            self.ctrl_c_hint_message = Some(
-                                                "Copy failed: run `tmux set -g allow-passthrough on`".to_string()
-                                            );
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Reset scroll offset to live view
-                    self.scroll_offset = 0;
-
-                    // Clear selection
-                    self.selection = None;
-                    self.server_render_dirty = true;
-                }
-            }
-            InputAction::ScrollUp { .. } => {
-                // Scroll into history — local offset only, applied at render time
-                let max = self.active_session.as_ref().and_then(|id| {
-                    let mgr = self.sessions.lock().unwrap();
-                    mgr.get(id).ok().map(|s| s.max_scroll_offset())
-                }).unwrap_or(0);
-                if self.scroll_offset < max {
-                    self.scroll_offset = (self.scroll_offset + 3).min(max);
-                    self.server_render_dirty = true;
-                }
-            }
-            InputAction::ScrollDown { .. } => {
-                // Scroll toward live view — local offset only
-                if self.scroll_offset > 0 {
-                    self.scroll_offset = self.scroll_offset.saturating_sub(3);
-                    self.server_render_dirty = true;
-                }
-            }
+            InputAction::Mouse(mouse) => self.handle_mouse(mouse)?,
             InputAction::ShowCtrlCHint => {
                 use std::time::Duration;
                 self.ctrl_c_hint_until = Some(Instant::now() + Duration::from_secs(3));
@@ -3670,6 +3738,7 @@ mod tests {
             restart_root_requested: false,
             server_start_time: Instant::now(),
             showing_help: false,
+            mouse_capture: None,
             selection: None,
             scroll_offset: 0,
             selection_scroll_base: 0,
@@ -3688,6 +3757,87 @@ mod tests {
             web_dialog: None,
             config,
         }
+    }
+
+    fn mouse_test_app(modes: &[u8]) -> App {
+        use std::os::fd::IntoRawFd;
+        let mut app = viewer_test_app();
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let backend = tttt_pty::RestoredPty::from_raw_fd(pty.master.into_raw_fd(), None).unwrap();
+        let mut session = PtySession::new(
+            "app".into(),
+            AnyPty::Restored(backend),
+            "app".into(),
+            80,
+            24,
+        );
+        session.inject_screen_data(modes);
+        app.sessions.lock().unwrap().add_session(session).unwrap();
+        app.active_session = Some("app".into());
+        app.session_order.push("app".into());
+        app
+    }
+
+    fn mouse_input(app: &mut App, bytes: &[u8]) {
+        let raw = RawInput {
+            bytes: bytes.to_vec(),
+        };
+        for event in app.input_parser.process(&raw) {
+            app.handle_input_event(event).unwrap();
+        }
+    }
+
+    #[test]
+    fn mouse_forwards_only_requested_events_and_preserves_input_order() {
+        let mut app = mouse_test_app(b"\x1b[?1002h\x1b[?1006h");
+        mouse_input(&mut app, b"a\x1b[<18;4;3M\x1b[<50;6;");
+        mouse_input(&mut app, b"4M\x1b[<18;6;4m\x1b[<35;9;9M\x1b[<73;10;12Mb");
+        assert_eq!(
+            app.pending_input["app"].user,
+            b"a\x1b[<18;4;3M\x1b[<50;6;4M\x1b[<18;6;4m\x1b[<73;10;12Mb".to_vec()
+        );
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn mouse_selection_and_scrollback_stay_local() {
+        let mut app = mouse_test_app(b"\x1b[?1003h\x1b[?1006h");
+        mouse_input(&mut app, b"\x1b[<4;2;3M");
+        assert!(app.selection.is_some());
+        mouse_input(&mut app, b"\x1b[<0;2;3m");
+        app.scroll_offset = 3;
+        mouse_input(&mut app, b"\x1b[<65;2;3M");
+        assert_eq!(app.scroll_offset, 0);
+        app.sessions
+            .lock()
+            .unwrap()
+            .get_mut("app")
+            .unwrap()
+            .inject_screen_data(b"\x1b[?1003l");
+        mouse_input(&mut app, b"\x1b[<0;2;3M");
+        assert!(app.selection.is_some());
+        assert!(app.pending_input.is_empty());
+    }
+
+    #[test]
+    fn mouse_translates_split_pane_viewport_and_clamps_captured_release() {
+        let mut app = mouse_test_app(b"\x1b[?1003h\x1b[?1006h\x1b[24;1H");
+        app.session_order = vec!["a".into(), "b".into(), "c".into(), "app".into()];
+        app.visible_sessions = app.session_order.clone();
+        let layout = compute_pane_layout(80, 24, app.config.sidebar_width, 4);
+        let rect = layout.pane_rects[3];
+        let offset = 24 - rect.height;
+        // Hover over the other pane, sidebar and hint, then release a local click.
+        mouse_input(
+            &mut app,
+            b"\x1b[<35;1;1M\x1b[<35;80;4M\x1b[<35;4;24M\x1b[<0;40;20m",
+        );
+        assert!(app.pending_input.is_empty());
+        let press = format!("\x1b[<0;{};{}M", rect.x + 2, rect.y + 3);
+        mouse_input(&mut app, press.as_bytes());
+        mouse_input(&mut app, b"\x1b[<0;80;24m");
+        let expected = format!("\x1b[<0;2;{}M\x1b[<0;{};24m", offset + 3, rect.width);
+        assert_eq!(app.pending_input["app"].user, expected.into_bytes());
     }
 
     #[test]
