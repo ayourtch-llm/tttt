@@ -27,6 +27,14 @@ impl Parser {
         }
     }
 
+    /// Process live terminal output and append replies to the caller's buffer.
+    /// Plain processing (e.g. replay) never accumulates replies.
+    pub fn process_with_replies(&mut self, bytes: &[u8], replies: &mut Vec<u8>) {
+        self.screen.replies = Some(std::mem::take(replies));
+        self.process(bytes);
+        *replies = self.screen.replies.take().unwrap_or_default();
+    }
+
     /// Resizes the terminal.
     pub fn set_size(&mut self, rows: u16, cols: u16) {
         self.screen.set_size(rows, cols);

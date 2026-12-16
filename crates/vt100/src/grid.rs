@@ -98,6 +98,15 @@ impl Grid {
         self.pos
     }
 
+    /// One-based CPR coordinates. Pending wrap leaves pos.col past the margin.
+    pub fn cursor_report(&self) -> (u16, u16) {
+        let top = if self.origin_mode { self.scroll_top } else { 0 };
+        (
+            self.pos.row.saturating_sub(top) + 1,
+            self.pos.col.saturating_add(1).min(self.size.cols),
+        )
+    }
+
     pub fn set_pos(&mut self, mut pos: Pos) {
         if self.origin_mode {
             pos.row = pos.row.saturating_add(self.scroll_top);

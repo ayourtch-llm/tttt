@@ -86,6 +86,8 @@ pub struct Screen {
     /// Populated when diagnostic tracking is enabled via
     /// `enable_diagnostic_tracking()`.
     unhandled: Option<Vec<String>>,
+    // Only populated while parsing live PTY output.
+    pub(crate) replies: Option<Vec<u8>>,
 }
 
 impl Screen {
@@ -115,6 +117,7 @@ impl Screen {
             errors: 0,
 
             unhandled: None,
+            replies: None,
         }
     }
 
@@ -1172,7 +1175,9 @@ impl Screen {
         let visual_bell_count = self.visual_bell_count;
         let errors = self.errors;
 
+        let replies = self.replies.take();
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());
+        self.replies = replies;
 
         self.title = title;
         self.icon_name = icon_name;
@@ -1676,7 +1681,7 @@ impl vte::Perform for Screen {
         &mut self,
         params: &vte::Params,
         intermediates: &[u8],
-        _ignore: bool,
+        ignore: bool,
         c: char,
     ) {
         // Guard: CSI sequences with intermediate bytes other than '?' (e.g. '>', '=', '!')
@@ -1716,6 +1721,14 @@ impl vte::Perform for Screen {
                 'h' => self.sm(params),
                 'l' => self.rm(params),
                 'm' => self.sgr(params),
+                'n' if !ignore && params.iter().eq([&[6][..]]) => {
+                    // Capture the position here, before later bytes move the cursor.
+                    let (row, col) = self.grid().cursor_report();
+                    if let Some(buf) = &mut self.replies {
+                        use std::io::Write as _;
+                        let _ = write!(buf, "\x1b[{row};{col}R");
+                    }
+                }
                 'r' => self.decstbm(canonicalize_params_decstbm(
                     params,
                     self.grid().size(),

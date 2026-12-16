@@ -34,6 +34,10 @@ impl ScreenBuffer {
         self.parser.process(data);
     }
 
+    pub(crate) fn process_with_replies(&mut self, data: &[u8], replies: &mut Vec<u8>) {
+        self.parser.process_with_replies(data, replies);
+    }
+
     /// Get the plain text contents of the visible screen.
     pub fn contents(&self) -> String {
         self.parser.screen().contents()

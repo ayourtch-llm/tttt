@@ -1850,10 +1850,12 @@ impl App {
                 let ids: Vec<String> = mgr.list().iter().map(|m| m.id.clone()).collect();
                 let mut visible_dirty = false;
                 for sid in ids {
-                    if active_id.as_deref() == Some(&sid) {
-                        continue; // already pumped above
-                    }
                     if let Ok(session) = mgr.get_mut(&sid) {
+                        // Retry partial replies even if the child is waiting silently.
+                        session.flush_terminal_replies();
+                        if active_id.as_deref() == Some(&sid) {
+                            continue; // already pumped above
+                        }
                         if let Ok((n, raw_bytes)) = session.pump_raw() {
                             if n > 0 {
                                 let _ = self.logger.log_event(&LogEvent::new(

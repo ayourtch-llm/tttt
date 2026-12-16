@@ -45,6 +45,7 @@ pub struct PtySession<B: PtyBackend> {
     pub name: Option<String>,
     backend: B,
     screen: ScreenBuffer,
+    terminal_replies: Vec<u8>,
     status: SessionStatus,
     command: String,
     created_at: Instant,
@@ -67,6 +68,7 @@ impl<B: PtyBackend> PtySession<B> {
             name: None,
             backend,
             screen: ScreenBuffer::new(cols, rows),
+            terminal_replies: Vec::new(),
             status: SessionStatus::Running,
             command,
             created_at: Instant::now(),
@@ -121,7 +123,14 @@ impl<B: PtyBackend> PtySession<B> {
         let mut buf = [0u8; 32768];
         let n = self.backend.read(&mut buf)?;
         if n > 0 {
-            self.screen.process(&buf[..n]);
+            // Bound the backlog if a child sends queries without reading replies.
+            if self.terminal_replies.len() < buf.len() {
+                self.screen
+                    .process_with_replies(&buf[..n], &mut self.terminal_replies);
+            } else {
+                self.screen.process(&buf[..n]);
+            }
+            self.flush_terminal_replies();
             self.last_output_time = Instant::now();
             if let Some(ref mut file) = self.capture_file {
                 file.write_all(&buf[..n])?;
@@ -130,6 +139,18 @@ impl<B: PtyBackend> PtySession<B> {
         }
         self.update_status()?;
         Ok((n, buf[..n].to_vec()))
+    }
+
+    /// Replies are terminal protocol traffic and must leave user idle time alone.
+    pub fn flush_terminal_replies(&mut self) {
+        if !self.terminal_replies.is_empty() {
+            match self.backend.try_write(&self.terminal_replies) {
+                Ok(n) => {
+                    self.terminal_replies.drain(..n);
+                }
+                Err(_) => self.terminal_replies.clear(),
+            }
+        }
     }
 
     /// Begin capturing raw PTY output to a temp file.
@@ -458,6 +479,32 @@ mod tests {
         let mut session = PtySession::new("t1".to_string(), mock, "bash".to_string(), 80, 24);
         session.pump().unwrap();
         assert_eq!(session.cursor_position(), (0, 2));
+    }
+
+    #[test]
+    fn cursor_reports_follow_resized_pane_and_query_order() {
+        let mut session = make_session();
+        session.resize(100, 30).unwrap();
+        let last_input = session.last_input_time();
+        session.backend_mut().queue_output(b"\x1b[?1049h\x1b[29;91H\x1b[6");
+        session.pump().unwrap();
+        assert!(session.backend().input_buf.is_empty());
+
+        let output = b"n\x1b[30;100Hx\x1b[6n\x1b[H\x1b[6n\x1b[?6n\x1b[5n";
+        session.backend_mut().queue_output(output);
+        assert_eq!(session.pump_raw().unwrap().1, output);
+        assert_eq!(session.backend().input_buf, b"\x1b[29;91R\x1b[30;100R\x1b[1;1R");
+        assert_eq!(session.last_input_time(), last_input);
+    }
+
+    #[test]
+    fn cursor_reports_use_origin_and_survive_terminal_reset() {
+        let mut session = make_session();
+        session.backend_mut().queue_output(
+            b"\x1b[5;20r\x1b[?6h\x1b[2;3H\x1b[6n\x1bc\x1b[6n",
+        );
+        session.pump().unwrap();
+        assert_eq!(session.backend().input_buf, b"\x1b[2;3R\x1b[1;1R");
     }
 
     #[test]
