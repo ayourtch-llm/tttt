@@ -20,6 +20,8 @@ pub(crate) struct PendingEnter {
     quiet_since: Option<Instant>,
     checks: usize,
     retries: usize,
+    /// Sent as a bracketed paste, so the composer may show only a placeholder.
+    pasted: bool,
 }
 
 impl PendingEnter {
@@ -34,6 +36,10 @@ impl PendingEnter {
             quiet_since: None,
             checks: 0,
             retries: 0,
+            pasted: session
+                .injection_bytes(text)
+                .windows(6)
+                .any(|w| w == b"\x1b[200~"),
         }
     }
 
@@ -76,6 +82,69 @@ fn normalized_input(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Claude Code's placeholder for a collapsed paste: `[Pasted text #N]`, or
+/// `[Pasted text #N +M lines]`. Nothing else may share the composer.
+fn is_paste_placeholder(input: &str) -> bool {
+    let Some(inner) = input
+        .strip_prefix("[Pasted text #")
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let (number, lines) = inner.split_once(' ').unwrap_or((inner, ""));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(number)
+        && (lines.is_empty()
+            || lines
+                .strip_prefix('+')
+                .and_then(|l| l.strip_suffix(" lines").or_else(|| l.strip_suffix(" line")))
+                .is_some_and(digits))
+}
+
+/// A long bracketed paste collapses to a placeholder in Claude Code, so
+/// `input_matches` can never see the injected text there and a lost Enter was
+/// never retried. Accept the placeholder alone, only in a framed composer;
+/// the caller's input-time and pending-input checks still rule out typing.
+fn paste_placeholder_pending<B: PtyBackend>(session: &PtySession<B>) -> bool {
+    let mut screen = session.screen().screen().clone();
+    screen.set_scrollback(0);
+    if session.synchronized_output() {
+        return false;
+    }
+    let cols = screen.size().1;
+    let lines: Vec<_> = screen.rows(0, cols).collect();
+    let Some(start) = lines
+        .iter()
+        .rposition(|line| prompt_input_column(line).is_some())
+    else {
+        return false;
+    };
+    let input_col = prompt_input_column(&lines[start]).unwrap();
+    let Some(end) = framed_input_end(&lines, start) else {
+        return false;
+    };
+    if input_col >= cols {
+        return false;
+    }
+    let actual = screen.contents_between(start as u16, input_col, end as u16, cols);
+    is_paste_placeholder(&normalized_input(&actual))
+}
+
+/// Last input row of a composer framed by rules above and below the prompt,
+/// with only blank rows between the top rule and the prompt.
+fn framed_input_end(lines: &[String], start: usize) -> Option<usize> {
+    let bottom = lines.iter().rposition(|line| is_input_rule(line))?;
+    let top = lines[..bottom]
+        .iter()
+        .rposition(|line| is_input_rule(line))?;
+    (top < start
+        && start < bottom
+        && lines[top + 1..start]
+            .iter()
+            .all(|line| line.trim().is_empty()))
+    .then_some(bottom - 1)
+}
+
 /// Require the latest identifiable prompt connected to the cursor, or the last
 /// framed composer, independently of cursor position or visibility. Unknown
 /// layouts and input whose identifying prefix has scrolled away fail closed.
@@ -99,18 +168,7 @@ fn input_matches<B: PtyBackend>(session: &PtySession<B>, text: &str) -> bool {
         return false;
     }
 
-    let bottom = lines.iter().rposition(|line| is_input_rule(line));
-    let framed_end = bottom.and_then(|bottom| {
-        let top = lines[..bottom]
-            .iter()
-            .rposition(|line| is_input_rule(line))?;
-        (top < start
-            && start < bottom
-            && lines[top + 1..start]
-                .iter()
-                .all(|line| line.trim().is_empty()))
-        .then_some(bottom - 1)
-    });
+    let framed_end = framed_input_end(&lines, start);
     let end = if let Some(end) = framed_end {
         end as u16
     } else {
@@ -235,7 +293,9 @@ pub(crate) fn drain_delayed_enters<B: PtyBackend>(
             enter.give_up(logger, "intervening input");
             return false;
         }
-        if !input_matches(session, &enter.text) {
+        if !input_matches(session, &enter.text)
+            && !(enter.pasted && paste_placeholder_pending(session))
+        {
             // This includes successful submission: history is never sufficient
             // evidence to send another Enter. Do not claim submission succeeded.
             enter.log(
@@ -710,6 +770,70 @@ mod tests {
             .0
             .iter()
             .any(|event| event.data.starts_with(b"[ENTER-RETRY")));
+    }
+
+    #[test]
+    fn paste_placeholder_shape_is_exact() {
+        for ok in ["[Pasted text #2]", "[Pasted text #12 +40 lines]", "[Pasted text #1 +1 line]"] {
+            assert!(is_paste_placeholder(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "[Pasted text #]",
+            "[Pasted text #2]short paste",
+            "[Pasted text #2] [Pasted text #3]",
+            "[Pasted text #x]",
+            "[Pasted text #2 +lines]",
+            "[Pasted text #2 40 lines]",
+        ] {
+            assert!(!is_paste_placeholder(bad), "{bad}");
+        }
+    }
+
+    /// The target collapses the paste: the framed composer shows only Claude
+    /// Code's placeholder, never the injected text (observed live 2026-12-19).
+    fn placeholder_harness(paste_mode: bool) -> Harness {
+        let text = "[CRON job-9]: a long hourly message that the composer collapses";
+        let mut h = Harness::new(text);
+        let session = h.sessions.get_mut("target").unwrap();
+        session.backend_mut().ignore_enters = usize::MAX;
+        if paste_mode {
+            session.inject_screen_data(b"\x1b[?2004h");
+        }
+        session.backend_mut().io.queue_output(
+            "\x1b[2J\x1b[HAccepted earlier\r\n────────────\r\n❯ [Pasted text #1 +3 lines] \r\n────────────\r\n  paste again to expand"
+                .as_bytes(),
+        );
+        session.pump().unwrap();
+        h.pending = vec![PendingEnter::new(session, text, h.start)];
+        assert_eq!(h.pending[0].pasted, paste_mode);
+        assert!(!input_matches(session, text));
+        h
+    }
+
+    #[test]
+    fn collapsed_paste_placeholder_still_gets_enter_retries() {
+        let mut h = placeholder_harness(true);
+        for (ms, enters) in [(100, 1), (1100, 2), (3100, 3), (7100, 4), (60000, 4)] {
+            h.tick(ms);
+            assert_eq!(h.backend().enters, enters, "at {ms} ms");
+        }
+        assert!(h.pending.is_empty());
+        assert!(h
+            .logger
+            .0
+            .iter()
+            .any(|event| event.data.starts_with(b"[ENTER-RETRY 1]")));
+    }
+
+    #[test]
+    fn placeholder_without_paste_injection_is_not_retried() {
+        let mut h = placeholder_harness(false);
+        for ms in [100, 1100, 3100, 7100] {
+            h.tick(ms);
+        }
+        assert_eq!(h.backend().enters, 1, "a placeholder we did not paste is not ours");
+        assert!(h.pending.is_empty());
     }
 
     #[test]
