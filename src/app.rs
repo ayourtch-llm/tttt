@@ -1443,9 +1443,17 @@ impl App {
             ));
             return;
         }
+        // The tttt_startup_done request only means something when persisted
+        // items can be held for it (--state-file); otherwise keep the plain line.
+        let done_hint = if self.config.state_file.is_some() {
+            " When you have finished them, call the tttt_startup_done tool."
+        } else {
+            ""
+        };
         let instruction = format!(
-            "STARTUP: Please read {} and follow the instructions in it. When you have finished them, call the tttt_startup_done tool.\n",
-            path.display()
+            "STARTUP: Please read {} and follow the instructions in it.{}\n",
+            path.display(),
+            done_hint
         );
         // "? for shortcuts" is replaced by the bypass-permissions warning when
         // claude runs with --dangerously-skip-permissions, so accept either.
@@ -1543,6 +1551,9 @@ impl App {
     /// the `tttt_startup_done` signal, which releases the held items
     /// immediately (the 10 s-idle-after-typing rule is gone).
     fn startup_inject_gate(&self) -> Option<schedule_persist::StartupInjectGate> {
+        // Without --state-file the STARTUP line does not ask for the signal,
+        // so never wait for it.
+        self.config.state_file.as_ref()?;
         let state = self.startup_inject.as_ref()?;
         let (delivered_at, done_at) = match state.status {
             StartupInjectStatus::Delivered(at) => (Some(at), None),
@@ -4505,8 +4516,36 @@ mod tests {
         let handoff = dir.path().join("handoff.md");
         std::fs::write(&handoff, "read your handoff").unwrap();
         app.config.inject_file = Some(handoff);
+        // The gate (and the tttt_startup_done request) only exist with persistence on.
+        if app.config.state_file.is_none() {
+            app.config.state_file = Some(dir.path().join("state.json"));
+        }
         app.setup_startup_inject("pty-1");
         assert!(app.startup_inject.is_some(), "watcher armed for an existing file");
+    }
+
+    #[test]
+    fn without_state_file_startup_line_is_plain_and_nothing_waits_for_the_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = dir.path().join("handoff.md");
+        std::fs::write(&handoff, "read your handoff").unwrap();
+        let mut app = viewer_test_app();
+        app.config.inject_file = Some(handoff);
+        assert!(app.config.state_file.is_none());
+        app.setup_startup_inject("pty-1");
+        let state = app.startup_inject.as_ref().expect("watcher armed");
+        assert!(state.instruction.starts_with("STARTUP: Please read "));
+        assert!(!state.instruction.contains("tttt_startup_done"), "{}", state.instruction);
+        assert!(app.startup_inject_gate().is_none(), "no state file => plain grace rule");
+    }
+
+    #[test]
+    fn with_state_file_startup_line_asks_for_the_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = viewer_test_app();
+        arm_startup_inject(&mut app, &dir);
+        let state = app.startup_inject.as_ref().unwrap();
+        assert!(state.instruction.contains("call the tttt_startup_done tool."), "{}", state.instruction);
     }
 
     #[test]
