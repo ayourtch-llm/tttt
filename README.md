@@ -69,8 +69,9 @@ All of this happened in a single 3-hour session where 16 features were implement
   output-idle for 10 s (at most 90 s after start); late reminders are prefixed with the
   lateness and original due time, e.g. `[late 13h02m, was due 2026-10-09 19:57] `. When
   `--inject-file` is configured, the STARTUP handoff line typed into the root session reads
-  `STARTUP: Please read <file> and follow the instructions in it. When you have finished them, call
-  the tttt_startup_done tool.` — and held items for the root session wait until that line has been
+  `STARTUP: Please read <file> and follow the instructions in it.`; with `--state-file` also set it
+  additionally asks `When you have finished them, call the tttt_startup_done tool.` — and held items
+  for the root session wait until that line has been
   typed AND the agent has called **`tttt_startup_done`** (typing is not processing: the agent may
   still be reading its handoff when a held item arrives). If the tool is never called, a fallback
   releases the held items 30 minutes (1800 s) after the STARTUP line was typed, so a crashed or
