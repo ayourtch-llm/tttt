@@ -41,6 +41,14 @@ struct Cli {
     #[arg(long)]
     tui_tools: bool,
 
+    /// Override how the tttt MCP server is injected into the root agent.
+    /// By default the style is detected from the root command basename; this
+    /// flag forces it instead (useful when launching through a wrapper script).
+    /// "none" disables injection entirely. An invalid value is rejected at
+    /// startup — there is no silent fallback to detection.
+    #[arg(long, value_enum, value_name = "STYLE")]
+    mcp_inject_style: Option<config::McpInjectStyle>,
+
     /// EXPERIMENTAL: enable the web UI and bind it to this HTTP port
     /// (e.g. 8080). The web console is experimental — use it only on
     /// trusted local networks or over a VPN, never on the open internet.
@@ -257,6 +265,11 @@ fn run_tui(cli: Cli) {
     }
     if cli.tui_tools {
         config.tui_tools = true;
+    }
+    // Explicit MCP injection style overrides basename detection (and "none"
+    // suppresses injection even when the basename would trigger it).
+    if let Some(style) = cli.mcp_inject_style {
+        config.mcp_inject_style = Some(style);
     }
     // Web UI settings (merged into config so they survive live reload)
     if let Some(p) = cli.http_port {

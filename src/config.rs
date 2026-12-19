@@ -101,7 +101,7 @@ pub struct Config {
 /// The MCP injection style used for the root agent. Selected explicitly by
 /// `--mcp-inject-style`; when unset, tttt detects it from the root command
 /// basename (see `app::spawn_root_backend`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum McpInjectStyle {
     /// Claude Code: pass `--mcp-config <json file>`.
