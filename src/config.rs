@@ -89,6 +89,29 @@ pub struct Config {
     /// not fired; they are reported in one "[missed while down]" inject.
     #[serde(default = "default_late_reminder_max")]
     pub late_reminder_max: u64,
+
+    /// Explicit MCP injection style for the root agent (`--mcp-inject-style`).
+    /// `None` keeps today's behavior: detect the style from the root command
+    /// basename. When set, it overrides that detection — including suppressing
+    /// injection entirely with [`McpInjectStyle::None`].
+    #[serde(default)]
+    pub mcp_inject_style: Option<McpInjectStyle>,
+}
+
+/// The MCP injection style used for the root agent. Selected explicitly by
+/// `--mcp-inject-style`; when unset, tttt detects it from the root command
+/// basename (see `app::spawn_root_backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpInjectStyle {
+    /// Claude Code: pass `--mcp-config <json file>`.
+    Claude,
+    /// Codex CLI: per-invocation `--config mcp_servers.tttt.*` overrides.
+    Codex,
+    /// opencode: merge the server in via the `OPENCODE_CONFIG_CONTENT` env var.
+    Opencode,
+    /// No injection at all — even when the basename would normally trigger one.
+    None,
 }
 
 fn default_late_reminder_max() -> u64 {
@@ -123,6 +146,7 @@ impl Default for Config {
             inject_file: None,
             state_file: None,
             late_reminder_max: default_late_reminder_max(),
+            mcp_inject_style: None,
         }
     }
 }
@@ -347,5 +371,46 @@ sidebar_width = 25
         assert_eq!(parsed.prefix_key, config.prefix_key);
         assert_eq!(parsed.sidebar_width, config.sidebar_width);
         assert_eq!(parsed.max_sessions, config.max_sessions);
+    }
+
+    #[test]
+    fn test_mcp_inject_style_defaults_to_detection() {
+        // Unset means "detect from the root command basename", exactly as before.
+        assert_eq!(Config::default().mcp_inject_style, None);
+    }
+
+    #[test]
+    fn test_mcp_inject_style_toml_roundtrip() {
+        let mut config = Config::default();
+        config.mcp_inject_style = Some(McpInjectStyle::Claude);
+        let toml_str = toml::to_string(&config).unwrap();
+        let parsed: Config = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.mcp_inject_style, Some(McpInjectStyle::Claude));
+
+        // A config file without the key still parses as None (serde default).
+        let parsed: Config = toml::from_str("prefix_key = 0x1c\n").unwrap();
+        assert_eq!(parsed.mcp_inject_style, None);
+    }
+
+    #[test]
+    fn test_mcp_inject_style_toml_parses_lowercase_names() {
+        for (name, expected) in [
+            ("claude", McpInjectStyle::Claude),
+            ("codex", McpInjectStyle::Codex),
+            ("opencode", McpInjectStyle::Opencode),
+            ("none", McpInjectStyle::None),
+        ] {
+            let parsed: Config =
+                toml::from_str(&format!("mcp_inject_style = \"{}\"\n", name)).unwrap();
+            assert_eq!(parsed.mcp_inject_style, Some(expected), "name {}", name);
+        }
+
+        // A typo must be a load error, never a silent fallback to detection.
+        let err = toml::from_str::<Config>("mcp_inject_style = \"bogus\"\n").unwrap_err();
+        assert!(
+            err.to_string().contains("unknown variant"),
+            "unexpected error: {}",
+            err
+        );
     }
 }
