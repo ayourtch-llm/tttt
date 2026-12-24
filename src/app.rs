@@ -788,6 +788,10 @@ pub struct App {
     scheduler_input_config: SchedulerInputConfig,
     /// Context refresh requests scheduled by the MCP handoff tool.
     context_refresh_queue: SharedContextRefreshQueue,
+    /// Auto-compact warning threshold (`None` = off), shared with the
+    /// `tttt_compact_warn` MCP tool. Starts from the config.
+    compact_warn_percent: tttt_mcp::SharedCompactWarnPercent,
+    compact_warn: crate::compact_warn::CompactWarn,
     /// Startup messages (web URL, listener warnings) queued before the root
     /// session exists; injected into the top of the root terminal on flush.
     startup_messages: Vec<String>,
@@ -986,6 +990,8 @@ impl App {
             pending_input: std::collections::HashMap::new(),
             scheduler_input_config: SchedulerInputConfig::from_env(),
             context_refresh_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            compact_warn_percent: Arc::new(Mutex::new(config.compact_warn_percent)),
+            compact_warn: Default::default(),
             startup_messages: Vec::new(),
             persist: None,
             pending_startup: Vec::new(),
@@ -2000,7 +2006,11 @@ impl App {
             watchers,
             scratchpad: self.scratchpad.lock().unwrap().clone(),
             sidebar_messages: self.sidebar_messages.lock().unwrap().clone(),
-            config: self.config.clone(),
+            config: Config {
+                // Keep a change made at runtime through the MCP tool.
+                compact_warn_percent: *self.compact_warn_percent.lock().unwrap(),
+                ..self.config.clone()
+            },
             screen_cols: self.screen_cols,
             screen_rows: self.screen_rows,
             restart_root: self.restart_root_requested,
@@ -2298,6 +2308,7 @@ impl App {
                     self.queue_injection(&target_id, &text);
                 }
             }
+            self.check_compact_warning(Instant::now());
             // The next notification can become eligible on the same tick as
             // the previous submit. Finish that submit before writing more text.
             self.drain_pending_delayed_enters();
@@ -3729,6 +3740,34 @@ impl App {
         );
     }
 
+    /// Ask the first session (the one the refresh tool acts on) to hand off
+    /// when its status row says auto-compaction is near.
+    fn check_compact_warning(&mut self, now: Instant) {
+        let Some(threshold) = *self.compact_warn_percent.lock().unwrap() else {
+            // Turning it back on starts afresh.
+            self.compact_warn = Default::default();
+            return;
+        };
+        if !self.compact_warn.check_due(now) {
+            return;
+        }
+        let Some(id) = self.session_order.first().cloned() else { return };
+        // A refresh is already on its way, or something is still being typed.
+        let busy = !self.context_refresh_queue.lock().unwrap().is_empty()
+            || !self.pending_injection_queue.is_empty()
+            || self.pending_input.get(&id).is_some_and(|input| !input.is_empty());
+        let (reading, input_idle) = {
+            let mgr = self.sessions.lock().unwrap();
+            let Ok(session) = mgr.get(&id) else { return };
+            (crate::compact_warn::read_session(session), session.input_idle_seconds())
+        };
+        let can_inject = !busy && input_idle >= Self::SCHEDULER_INPUT_IDLE_THRESHOLD;
+        if let Some(percent) = self.compact_warn.observe(reading, threshold, can_inject, now) {
+            let text = crate::compact_warn::warning_text(percent, self.config.inject_file.as_deref());
+            self.queue_injection(&id, &text);
+        }
+    }
+
     fn inject_context_refresh_text(&mut self, text: &str, stage: &str) -> bool {
         let Some(session_id) = self.session_order.first().cloned() else {
             return false;
@@ -3794,6 +3833,7 @@ impl App {
                         let sidebar_dirty = self.sidebar_dirty.clone();
                         let tui_state = self.tui_state.clone();
                         let context_refresh_queue = self.context_refresh_queue.clone();
+                        let compact_warn_percent = self.compact_warn_percent.clone();
                         let startup_done_signal = self.startup_done_signal.clone();
                         let tui_tools_enabled = self.config.tui_tools;
                         let screen_cols = self.screen_cols;
@@ -3804,7 +3844,7 @@ impl App {
                         let sqlite_logger = self.sqlite_logger.clone();
                         std::thread::spawn(move || {
                             use tttt_mcp::proxy::handle_proxy_client;
-                            use tttt_mcp::{PtyToolHandler, ReplayToolHandler, SchedulerToolHandler, NotificationToolHandler, ScratchpadToolHandler, SidebarMessageToolHandler, TuiToolHandler, CompositeToolHandler, ContextRefreshToolHandler, StartupDoneToolHandler};
+                            use tttt_mcp::{PtyToolHandler, ReplayToolHandler, SchedulerToolHandler, NotificationToolHandler, ScratchpadToolHandler, SidebarMessageToolHandler, TuiToolHandler, CompositeToolHandler, ContextRefreshToolHandler, CompactWarnToolHandler, StartupDoneToolHandler};
 
                             // Set the stream to blocking mode for the handler
                             let _ = stream.set_nonblocking(false);
@@ -3830,6 +3870,7 @@ impl App {
                             composite.add_handler(Box::new(scheduler_handler));
                             composite.add_handler(Box::new(notif_handler));
                             composite.add_handler(Box::new(context_refresh_handler));
+                            composite.add_handler(Box::new(CompactWarnToolHandler::new(compact_warn_percent)));
                             composite.add_handler(Box::new(startup_done_handler));
                             composite.add_handler(Box::new(scratchpad_handler));
                             composite.add_handler(Box::new(sidebar_handler));
@@ -4321,6 +4362,8 @@ mod tests {
             pending_input: std::collections::HashMap::new(),
             scheduler_input_config: crate::pending_input::SchedulerInputConfig::from_env(),
             context_refresh_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            compact_warn_percent: Arc::new(Mutex::new(config.compact_warn_percent)),
+            compact_warn: Default::default(),
             startup_messages: Vec::new(),
             persist: None,
             pending_startup: Vec::new(),
@@ -4659,6 +4702,91 @@ mod tests {
         }
         app.setup_startup_inject("pty-1");
         assert!(app.startup_inject.is_some(), "watcher armed for an existing file");
+    }
+
+    // --- Auto-compact warning ---
+
+    const NEARLY_FULL: &str = "\x1b[2J\x1b[H  4% until auto-compact \u{b7} Update available\r\n\
+        \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n\u{276f} \r\n\
+        \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n  bypass permissions on";
+
+    /// Two sessions near auto-compaction, and a time at which their input has
+    /// been idle long enough (the sessions really wait: input idle is wall time).
+    fn compact_warn_app(percent: Option<u8>) -> App {
+        let mut app = viewer_test_app();
+        *app.compact_warn_percent.lock().unwrap() = percent;
+        for id in ["pty-1", "pty-2"] {
+            add_live_session(&mut app, id, "claude");
+            app.sessions.lock().unwrap().get_mut(id).unwrap()
+                .inject_screen_data(NEARLY_FULL.as_bytes());
+        }
+        app
+    }
+
+    fn wait_input_idle() {
+        std::thread::sleep(std::time::Duration::from_millis(2050));
+    }
+
+    #[test]
+    fn compact_warning_is_queued_once_for_the_first_session_when_input_is_idle() {
+        let mut app = compact_warn_app(Some(5));
+        let t0 = Instant::now();
+        let secs = std::time::Duration::from_secs;
+        app.check_compact_warning(t0);
+        assert!(app.pending_injection_queue.is_empty(), "input too recent");
+        wait_input_idle();
+        app.check_compact_warning(t0 + secs(3));
+        assert_eq!(app.pending_injection_queue.len(), 1);
+        let (target, text) = app.pending_injection_queue.pop_front().unwrap();
+        assert_eq!(target, "pty-1");
+        assert!(text.contains("4% until auto-compact"), "{text}");
+        app.check_compact_warning(t0 + secs(6));
+        assert!(app.pending_injection_queue.is_empty(), "only once");
+        // Off and on again asks again.
+        *app.compact_warn_percent.lock().unwrap() = None;
+        app.check_compact_warning(t0 + secs(7));
+        assert!(app.pending_injection_queue.is_empty());
+        *app.compact_warn_percent.lock().unwrap() = Some(5);
+        app.check_compact_warning(t0 + secs(8));
+        assert_eq!(app.pending_injection_queue.len(), 1);
+    }
+
+    #[test]
+    fn compact_warning_waits_for_a_scheduled_refresh_and_respects_the_threshold() {
+        let mut app = compact_warn_app(Some(5));
+        let t0 = Instant::now();
+        let secs = std::time::Duration::from_secs;
+        wait_input_idle();
+        app.context_refresh_queue.lock().unwrap().push_back(context_refresh_request(t0));
+        app.check_compact_warning(t0 + secs(3));
+        assert!(app.pending_injection_queue.is_empty(), "refresh already scheduled");
+        app.context_refresh_queue.lock().unwrap().clear();
+        *app.compact_warn_percent.lock().unwrap() = Some(3);
+        app.check_compact_warning(t0 + secs(5));
+        assert!(app.pending_injection_queue.is_empty(), "4% is above the threshold");
+        *app.compact_warn_percent.lock().unwrap() = Some(4);
+        app.check_compact_warning(t0 + secs(7));
+        assert_eq!(app.pending_injection_queue.len(), 1);
+    }
+
+    #[test]
+    fn compact_warning_is_off_by_default() {
+        assert_eq!(*viewer_test_app().compact_warn_percent.lock().unwrap(), None);
+        let mut app = compact_warn_app(None);
+        wait_input_idle();
+        app.check_compact_warning(Instant::now());
+        assert!(app.pending_injection_queue.is_empty());
+    }
+
+    #[test]
+    fn compact_warning_setting_survives_a_live_reload() {
+        let app = viewer_test_app();
+        *app.compact_warn_percent.lock().unwrap() = Some(3);
+        let saved = app.prepare_reload().unwrap();
+        assert_eq!(saved.config.compact_warn_percent, Some(3));
+        *app.compact_warn_percent.lock().unwrap() = None;
+        let saved = app.prepare_reload().unwrap();
+        assert_eq!(saved.config.compact_warn_percent, None);
     }
 
     #[test]

@@ -46,6 +46,8 @@ All of this happened in a single 3-hour session where 16 features were implement
 - **`tttt_notify_on_pattern`** — Watch a session's screen and inject text into another session when a pattern matches
 - **`tttt_notify_on_prompt`** — One-shot version for prompt detection
 - **`tttt_self_inject`** — Agent injects text into its own session
+- **`tttt_compact_warn`** — Turn the auto-compact warning on or off while tttt is running, or change its percentage (same setting as `--compact-warn`)
+- **`--compact-warn[=PERCENT]`** — Opt-in: when Claude Code in the first terminal shows `N% until auto-compact` at or below `PERCENT` (default 5), tttt asks it once to write and commit a handoff file (the `--inject-file` if set, otherwise `handoff.md`) and refresh into it with `tttt_clear_and_read_handoff_md`. Also available as `compact_warn_percent` in the config file
 - **`tttt_pty_handle_rate_limit`** — Detects Claude Code rate limit dialogs, parses the reset time (timezone-aware), waits, and auto-continues
 
 ### Session Replay

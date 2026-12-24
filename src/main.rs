@@ -1,5 +1,6 @@
 mod app;
 mod attach;
+mod compact_warn;
 mod config;
 pub mod ctl;
 mod diag;
@@ -99,6 +100,20 @@ struct Cli {
     /// single "[missed while down]" inject instead. Default: 3600.
     #[arg(long)]
     late_reminder_max: Option<u64>,
+
+    /// When Claude Code in the first terminal is about to auto-compact, ask it
+    /// to write and commit a handoff file and refresh into it. Warns at 5% left
+    /// unless another percentage is given (--compact-warn=3). Off by default;
+    /// the tttt_compact_warn MCP tool changes it at runtime.
+    #[arg(
+        long,
+        value_name = "PERCENT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "5",
+        value_parser = clap::value_parser!(u8).range(1..=100)
+    )]
+    compact_warn: Option<u8>,
 
     /// Arguments to pass to the root command (after --)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -301,6 +316,9 @@ fn run_tui(cli: Cli) {
     }
     if let Some(max) = cli.late_reminder_max {
         config.late_reminder_max = max;
+    }
+    if cli.compact_warn.is_some() {
+        config.compact_warn_percent = cli.compact_warn;
     }
     // Generate the web access token (if one will be needed) into the config
     // BEFORE App::new clones it, so the token survives SIGUSR1 live reload
@@ -647,5 +665,23 @@ fn run_standalone_mcp_server(workdir: Option<PathBuf>) {
     if let Err(e) = server.run() {
         eprintln!("MCP server error: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_warn_flag_takes_an_optional_percentage() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.compact_warn);
+        assert_eq!(parse(&["tttt"]).unwrap(), None);
+        assert_eq!(parse(&["tttt", "--compact-warn"]).unwrap(), Some(5));
+        assert_eq!(parse(&["tttt", "--compact-warn=3"]).unwrap(), Some(3));
+        // The flag must not swallow what follows it.
+        let cli = Cli::try_parse_from(["tttt", "--compact-warn", "-e", "claude"]).unwrap();
+        assert_eq!((cli.compact_warn, cli.command.as_deref()), (Some(5), Some("claude")));
+        assert!(parse(&["tttt", "--compact-warn=0"]).is_err());
+        assert!(parse(&["tttt", "--compact-warn=101"]).is_err());
     }
 }

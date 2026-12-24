@@ -1337,6 +1337,71 @@ impl ToolHandler for ContextRefreshToolHandler {
     }
 }
 
+// === Auto-compact warning switch ===
+
+/// Percentage at or below which the app warns the agent about auto-compaction;
+/// `None` = off. Written by the MCP tool, read by the event loop.
+pub type SharedCompactWarnPercent = Arc<Mutex<Option<u8>>>;
+
+/// Threshold used when the warning is turned on without a percentage.
+const DEFAULT_COMPACT_WARN_PERCENT: u8 = 5;
+
+/// Handles the `tttt_compact_warn` tool call.
+pub struct CompactWarnToolHandler {
+    percent: SharedCompactWarnPercent,
+}
+
+impl CompactWarnToolHandler {
+    pub fn new(percent: SharedCompactWarnPercent) -> Self {
+        Self { percent }
+    }
+
+    fn handle_compact_warn(&self, args: &Value) -> Result<Value> {
+        // A mistyped argument must not be mistaken for a status query.
+        let enabled = match &args["enabled"] {
+            Value::Null => None,
+            Value::Bool(b) => Some(*b),
+            _ => return Err(McpError::InvalidParams("enabled must be a boolean".into())),
+        };
+        let percent = match &args["percent"] {
+            Value::Null => None,
+            v => Some(
+                v.as_u64()
+                    .filter(|p| (1..=100).contains(p))
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("percent must be an integer from 1 to 100".into())
+                    })? as u8,
+            ),
+        };
+        let mut current = self
+            .percent
+            .lock()
+            .map_err(|e| McpError::Protocol(e.to_string()))?;
+        match (enabled, percent) {
+            (Some(false), _) => *current = None,
+            (_, Some(p)) => *current = Some(p),
+            (Some(true), None) => {
+                current.get_or_insert(DEFAULT_COMPACT_WARN_PERCENT);
+            }
+            (None, None) => {}
+        }
+        Ok(json!({"enabled": current.is_some(), "percent": *current}))
+    }
+}
+
+impl ToolHandler for CompactWarnToolHandler {
+    fn handle_tool_call(&mut self, name: &str, args: &Value) -> Result<Value> {
+        match name {
+            "tttt_compact_warn" => self.handle_compact_warn(args),
+            _ => Err(McpError::ToolNotFound(name.to_string())),
+        }
+    }
+
+    fn tool_definitions(&self) -> Vec<Value> {
+        crate::tools::compact_warn_tool_definitions()
+    }
+}
+
 // === Startup-done tool handler (FIX1c) ===
 
 /// The shared `tttt_startup_done` signal between the MCP tool and the app:
@@ -2470,6 +2535,40 @@ mod tests {
         let mut handler = make_scheduler_handler();
         let result = handler.handle_tool_call("tttt_cron_delete", &json!({"job_id": "nope"}));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn compact_warn_tool_switches_and_reports_the_setting() {
+        let shared: SharedCompactWarnPercent = Arc::new(Mutex::new(None));
+        let mut handler = CompactWarnToolHandler::new(shared.clone());
+        assert_eq!(handler.tool_definitions()[0]["name"], "tttt_compact_warn");
+        let mut call = |args: Value| handler.handle_tool_call("tttt_compact_warn", &args).unwrap();
+
+        assert_eq!(call(json!({})), json!({"enabled": false, "percent": null}));
+        assert_eq!(call(json!({"enabled": true})), json!({"enabled": true, "percent": 5}));
+        assert_eq!(call(json!({"percent": 3})), json!({"enabled": true, "percent": 3}));
+        // Turning on what is already on keeps the chosen percentage.
+        assert_eq!(call(json!({"enabled": true})), json!({"enabled": true, "percent": 3}));
+        assert_eq!(*shared.lock().unwrap(), Some(3));
+        assert_eq!(call(json!({"enabled": false, "percent": 3}))["enabled"], false);
+        assert_eq!(*shared.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn compact_warn_tool_rejects_bad_arguments_without_changing_anything() {
+        let shared: SharedCompactWarnPercent = Arc::new(Mutex::new(Some(4)));
+        let mut handler = CompactWarnToolHandler::new(shared.clone());
+        for args in [
+            json!({"enabled": "false"}),
+            json!({"percent": 0}),
+            json!({"percent": 101}),
+            json!({"percent": 2.5}),
+            json!({"percent": "3"}),
+        ] {
+            assert!(handler.handle_tool_call("tttt_compact_warn", &args).is_err(), "{args}");
+        }
+        assert!(handler.handle_tool_call("other", &json!({})).is_err());
+        assert_eq!(*shared.lock().unwrap(), Some(4));
     }
 
     #[test]

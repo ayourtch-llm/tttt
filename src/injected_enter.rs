@@ -94,7 +94,7 @@ impl PendingEnter {
 /// Column after a known prompt, including an empty prompt whose trailing space
 /// was trimmed by VT100. Some composers use a nonbreaking space instead.
 /// Empty prompts must still separate input from history.
-fn prompt_input_column(line: &str) -> Option<u16> {
+pub(crate) fn prompt_input_column(line: &str) -> Option<u16> {
     let trimmed = line.trim_start_matches(' ');
     let mut chars = trimmed.chars();
     if !matches!(chars.next()?, '❯' | '›' | '>' | '$' | '#')
@@ -105,7 +105,7 @@ fn prompt_input_column(line: &str) -> Option<u16> {
     Some(((line.len() - trimmed.len()) as u16).saturating_add(2))
 }
 
-fn is_input_rule(line: &str) -> bool {
+pub(crate) fn is_input_rule(line: &str) -> bool {
     let line = line.trim();
     line.chars().count() >= 4 && line.chars().all(|c| c == '─' || c == '━')
 }
@@ -164,7 +164,7 @@ fn paste_placeholder_pending<B: PtyBackend>(session: &PtySession<B>) -> bool {
 
 /// Last input row of a composer framed by rules above and below the prompt,
 /// with only blank rows between the top rule and the prompt.
-fn framed_input_end(lines: &[String], start: usize) -> Option<usize> {
+pub(crate) fn framed_input_end(lines: &[String], start: usize) -> Option<usize> {
     let bottom = lines.iter().rposition(|line| is_input_rule(line))?;
     let top = lines[..bottom]
         .iter()

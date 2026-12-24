@@ -96,6 +96,12 @@ pub struct Config {
     /// injection entirely with [`McpInjectStyle::None`].
     #[serde(default)]
     pub mcp_inject_style: Option<McpInjectStyle>,
+
+    /// Ask the root agent to hand off and refresh its context once Claude Code
+    /// shows this many percent (or fewer) until auto-compact. `None` = off.
+    /// Can be changed at runtime with the `tttt_compact_warn` tool.
+    #[serde(default)]
+    pub compact_warn_percent: Option<u8>,
 }
 
 /// The MCP injection style used for the root agent. Selected explicitly by
@@ -147,6 +153,7 @@ impl Default for Config {
             state_file: None,
             late_reminder_max: default_late_reminder_max(),
             mcp_inject_style: None,
+            compact_warn_percent: None,
         }
     }
 }
@@ -371,6 +378,15 @@ sidebar_width = 25
         assert_eq!(parsed.prefix_key, config.prefix_key);
         assert_eq!(parsed.sidebar_width, config.sidebar_width);
         assert_eq!(parsed.max_sessions, config.max_sessions);
+    }
+
+    #[test]
+    fn test_compact_warn_percent_is_off_unless_configured() {
+        assert_eq!(Config::default().compact_warn_percent, None);
+        let parsed: Config = toml::from_str("prefix_key = 0x1c\n").unwrap();
+        assert_eq!(parsed.compact_warn_percent, None);
+        let parsed: Config = toml::from_str("compact_warn_percent = 3\n").unwrap();
+        assert_eq!(parsed.compact_warn_percent, Some(3));
     }
 
     #[test]

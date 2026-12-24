@@ -377,6 +377,21 @@ pub fn context_refresh_tool_definitions() -> Vec<Value> {
     })]
 }
 
+/// Returns tool definitions for the auto-compact warning switch.
+pub fn compact_warn_tool_definitions() -> Vec<Value> {
+    vec![json!({
+        "name": "tttt_compact_warn",
+        "description": "Turn the auto-compact warning on or off, or show its current setting when called without arguments. While on, tttt watches the first terminal for Claude Code's 'N% until auto-compact' indicator and asks the agent once to write and commit a handoff file and refresh into it with tttt_clear_and_read_handoff_md. The setting lasts until tttt exits and survives live reloads.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enabled": { "type": "boolean", "description": "true to turn the warning on, false to turn it off" },
+                "percent": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Warn at this many percent left or fewer (default: 5). Claude Code only shows the indicator from about 5%. Giving a percentage turns the warning on." }
+            }
+        }
+    })]
+}
+
 /// Returns tool definitions for session replay tools.
 pub fn replay_tool_definitions() -> Vec<Value> {
     vec![
@@ -586,6 +601,7 @@ mod tests {
             .chain(scheduler_tool_definitions())
             .chain(notification_tool_definitions())
             .chain(context_refresh_tool_definitions())
+            .chain(compact_warn_tool_definitions())
             .chain(scratchpad_tool_definitions())
             .chain(sidebar_tool_definitions())
             .chain(replay_tool_definitions())
