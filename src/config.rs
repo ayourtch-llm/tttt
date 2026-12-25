@@ -102,6 +102,102 @@ pub struct Config {
     /// Can be changed at runtime with the `tttt_compact_warn` tool.
     #[serde(default)]
     pub compact_warn_percent: Option<u8>,
+
+    /// Name identifying this instance to remote peers (`--peer-name`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_name: Option<String>,
+
+    /// Optional UDP port to bind for the iroh peer-to-peer endpoint (`--peer-port`).
+    /// When omitted, the OS assigns an ephemeral UDP port automatically.
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_port: Option<u16>,
+
+    /// Optional bind host/IP for the iroh peer-to-peer UDP socket (`--peer-host`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_host: Option<String>,
+
+    /// Path to persist this instance's iroh Ed25519 secret key (`--peer-secret-key`).
+    /// Keeps the node's EndpointId stable across restarts.
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_secret_key: Option<PathBuf>,
+
+    /// Relay mode for iroh peer-to-peer transport (`--peer-relay`):
+    /// `"default"` (n0 relays + NAT traversal), `"disabled"` (LAN/direct only),
+    /// or a custom relay URL (`"https://..."`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_relay: Option<String>,
+
+    /// CA certificate PEM for mutual certificate peer authentication (`--peer-ca`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_ca: Option<PathBuf>,
+
+    /// This instance's certificate PEM for mutual certificate peer authentication (`--peer-cert`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_cert: Option<PathBuf>,
+
+    /// This instance's private key PEM for mutual certificate peer authentication (`--peer-key`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_key: Option<PathBuf>,
+
+    /// Pre-shared key for peer-to-peer authentication (`--peer-psk` / `TTTT_PEER_PSK`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_psk: Option<String>,
+
+    /// Path to a file containing the pre-shared key (`--peer-psk-file`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peer_psk_file: Option<PathBuf>,
+
+    /// Initial known peer instances (`[[peers]]` in TOML or `--peer name=<id-or-ticket>`).
+    #[cfg(feature = "peer")]
+    #[serde(default)]
+    pub peers: Vec<PeerEntry>,
+}
+
+/// Authentication mode for peer-to-peer communication.
+#[cfg(feature = "peer")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerAuthMode {
+    /// Mutual TLS with CA-signed X.509 certificates.
+    Mtls,
+    /// Pre-shared key with TLS channel-bound mutual HMAC-SHA256 authentication.
+    Psk,
+}
+
+/// Configuration for a known remote `tttt` peer instance.
+#[cfg(feature = "peer")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEntry {
+    /// Logical peer name (used in MCP tools and `[PEER:<name>]` prefixes).
+    pub name: String,
+    /// Remote iroh EndpointId (64-char hex) or `tttt-peer:<ticket>` address.
+    pub address: String,
+    /// Optional auth mode override (`mtls` or `psk`). When omitted, uses the
+    /// local instance's configured peer auth mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<PeerAuthMode>,
+    /// Optional per-peer pre-shared key (overrides local `peer_psk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk: Option<String>,
+    /// Optional path to a file containing a per-peer pre-shared key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk_file: Option<PathBuf>,
+    /// Optional CA certificate PEM override for verifying this peer in mTLS mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<PathBuf>,
+    /// Optional expected X.509 DNS/CN name for certificate verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
 }
 
 /// The MCP injection style used for the root agent. Selected explicitly by
@@ -157,11 +253,47 @@ impl Default for Config {
             late_reminder_max: default_late_reminder_max(),
             mcp_inject_style: None,
             compact_warn_percent: None,
+            #[cfg(feature = "peer")]
+            peer_name: None,
+            #[cfg(feature = "peer")]
+            peer_port: None,
+            #[cfg(feature = "peer")]
+            peer_host: None,
+            #[cfg(feature = "peer")]
+            peer_secret_key: None,
+            #[cfg(feature = "peer")]
+            peer_relay: None,
+            #[cfg(feature = "peer")]
+            peer_ca: None,
+            #[cfg(feature = "peer")]
+            peer_cert: None,
+            #[cfg(feature = "peer")]
+            peer_key: None,
+            #[cfg(feature = "peer")]
+            peer_psk: None,
+            #[cfg(feature = "peer")]
+            peer_psk_file: None,
+            #[cfg(feature = "peer")]
+            peers: Vec::new(),
         }
     }
 }
 
 impl Config {
+    /// Returns true when any opt-in peer communication setting is configured.
+    #[cfg(feature = "peer")]
+    pub fn peer_enabled(&self) -> bool {
+        self.peer_name.is_some()
+            || self.peer_port.is_some()
+            || self.peer_secret_key.is_some()
+            || self.peer_relay.is_some()
+            || self.peer_ca.is_some()
+            || self.peer_cert.is_some()
+            || self.peer_key.is_some()
+            || self.peer_psk.is_some()
+            || self.peer_psk_file.is_some()
+            || !self.peers.is_empty()
+    }
     /// Load configuration from a TOML file, falling back to defaults.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let contents = std::fs::read_to_string(path.as_ref())?;
@@ -235,6 +367,59 @@ impl Config {
                 self.secure = true;
             } else if val == "0" || val.eq_ignore_ascii_case("false") {
                 self.secure = false;
+            }
+        }
+        #[cfg(feature = "peer")]
+        {
+            if let Ok(val) = std::env::var("TTTT_PEER_NAME") {
+                if !val.is_empty() {
+                    self.peer_name = Some(val);
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_PORT") {
+                if let Ok(port) = val.parse::<u16>() {
+                    self.peer_port = Some(port);
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_HOST") {
+                if !val.is_empty() {
+                    self.peer_host = Some(val);
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_SECRET_KEY") {
+                if !val.is_empty() {
+                    self.peer_secret_key = Some(PathBuf::from(val));
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_RELAY") {
+                if !val.is_empty() {
+                    self.peer_relay = Some(val);
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_CA") {
+                if !val.is_empty() {
+                    self.peer_ca = Some(PathBuf::from(val));
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_CERT") {
+                if !val.is_empty() {
+                    self.peer_cert = Some(PathBuf::from(val));
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_KEY") {
+                if !val.is_empty() {
+                    self.peer_key = Some(PathBuf::from(val));
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_PSK") {
+                if !val.is_empty() {
+                    self.peer_psk = Some(val);
+                }
+            }
+            if let Ok(val) = std::env::var("TTTT_PEER_PSK_FILE") {
+                if !val.is_empty() {
+                    self.peer_psk_file = Some(PathBuf::from(val));
+                }
             }
         }
     }
@@ -432,5 +617,43 @@ sidebar_width = 25
             "unexpected error: {}",
             err
         );
+    }
+
+    #[cfg(feature = "peer")]
+    #[test]
+    fn test_peer_config_defaults_off_and_parses_toml() {
+        assert!(!Config::default().peer_enabled());
+
+        let toml_str = r#"
+peer_name = "orchestrator"
+peer_host = "0.0.0.0"
+peer_port = 7443
+peer_secret_key = "/etc/tttt/peer.key"
+peer_relay = "disabled"
+peer_ca = "/etc/tttt/ca.pem"
+peer_cert = "/etc/tttt/orchestrator.pem"
+peer_key = "/etc/tttt/orchestrator.key.pem"
+
+[[peers]]
+name = "worker-1"
+address = "tttt-peer:example"
+auth = "mtls"
+server_name = "worker-1"
+
+[[peers]]
+name = "worker-2"
+address = "tttt-peer:example2"
+auth = "psk"
+psk_file = "/etc/tttt/worker2.psk"
+"#;
+        let parsed: Config = toml::from_str(toml_str).unwrap();
+        assert!(parsed.peer_enabled());
+        assert_eq!(parsed.peer_name.as_deref(), Some("orchestrator"));
+        assert_eq!(parsed.peer_port, Some(7443));
+        assert_eq!(parsed.peer_secret_key, Some(PathBuf::from("/etc/tttt/peer.key")));
+        assert_eq!(parsed.peer_relay.as_deref(), Some("disabled"));
+        assert_eq!(parsed.peers.len(), 2);
+        assert_eq!(parsed.peers[0].auth, Some(PeerAuthMode::Mtls));
+        assert_eq!(parsed.peers[1].auth, Some(PeerAuthMode::Psk));
     }
 }

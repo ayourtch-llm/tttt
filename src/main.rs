@@ -5,6 +5,8 @@ mod config;
 pub mod ctl;
 mod diag;
 mod injected_enter;
+#[cfg(feature = "peer")]
+mod peer;
 mod pending_input;
 mod reload;
 mod replay_tui;
@@ -115,6 +117,61 @@ struct Cli {
     )]
     compact_warn: Option<u8>,
 
+    /// Name identifying this instance to remote peers (enables peer mode; default: hostname)
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_name: Option<String>,
+
+    /// Optional UDP port to bind for the iroh peer-to-peer endpoint
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_port: Option<u16>,
+
+    /// Optional bind host/IP for the iroh peer-to-peer UDP socket
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_host: Option<String>,
+
+    /// Path to persist this instance's iroh Ed25519 secret key (keeps EndpointId stable)
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_secret_key: Option<PathBuf>,
+
+    /// Relay mode for iroh peer-to-peer transport: default, disabled, or a custom https://... relay URL
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_relay: Option<String>,
+
+    /// CA certificate PEM for mutual certificate peer authentication
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_ca: Option<PathBuf>,
+
+    /// This instance's certificate PEM for mutual certificate peer authentication
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_cert: Option<PathBuf>,
+
+    /// This instance's private key PEM for mutual certificate peer authentication
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_key: Option<PathBuf>,
+
+    /// Pre-shared key for peer-to-peer authentication (prefer --peer-psk-file or TTTT_PEER_PSK)
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_psk: Option<String>,
+
+    /// Path to a file containing the pre-shared key for peer-to-peer authentication
+    #[cfg(feature = "peer")]
+    #[arg(long)]
+    peer_psk_file: Option<PathBuf>,
+
+    /// Known remote peer as NAME=<ENDPOINT_ID_OR_TICKET> (repeatable; peers can also be added at runtime via MCP)
+    #[cfg(feature = "peer")]
+    #[arg(long = "peer", value_name = "NAME=ID_OR_TICKET")]
+    peers: Vec<String>,
+
     /// Arguments to pass to the root command (after --)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     root_args: Vec<String>,
@@ -177,6 +234,13 @@ enum Commands {
         #[command(subcommand)]
         command: ctl::CtlCommand,
     },
+
+    /// Provision certificates and pre-shared keys for peer-to-peer tttt communication
+    #[cfg(feature = "peer")]
+    Peer {
+        #[command(subcommand)]
+        command: peer::PeerCommand,
+    },
 }
 
 fn main() {
@@ -236,6 +300,10 @@ fn main() {
         }
         Some(Commands::Ctl { command }) => {
             ctl::run_command(command);
+        }
+        #[cfg(feature = "peer")]
+        Some(Commands::Peer { command }) => {
+            peer::run_command(command);
         }
         None => {
             run_tui(cli);
@@ -320,6 +388,52 @@ fn run_tui(cli: Cli) {
     if cli.compact_warn.is_some() {
         config.compact_warn_percent = cli.compact_warn;
     }
+    #[cfg(feature = "peer")]
+    {
+        if cli.peer_name.is_some() {
+            config.peer_name = cli.peer_name.clone();
+        }
+        if cli.peer_port.is_some() {
+            config.peer_port = cli.peer_port;
+        }
+        if cli.peer_host.is_some() {
+            config.peer_host = cli.peer_host.clone();
+        }
+        if cli.peer_secret_key.is_some() {
+            config.peer_secret_key = cli.peer_secret_key.clone();
+        }
+        if cli.peer_relay.is_some() {
+            config.peer_relay = cli.peer_relay.clone();
+        }
+        if cli.peer_ca.is_some() {
+            config.peer_ca = cli.peer_ca.clone();
+        }
+        if cli.peer_cert.is_some() {
+            config.peer_cert = cli.peer_cert.clone();
+        }
+        if cli.peer_key.is_some() {
+            config.peer_key = cli.peer_key.clone();
+        }
+        if cli.peer_psk.is_some() {
+            config.peer_psk = cli.peer_psk.clone();
+        }
+        if cli.peer_psk_file.is_some() {
+            config.peer_psk_file = cli.peer_psk_file.clone();
+        }
+        for spec in &cli.peers {
+            match peer::parse_cli_peer(spec) {
+                Ok(entry) => {
+                    // Replace any config-file peer with the same name.
+                    config.peers.retain(|p| p.name != entry.name);
+                    config.peers.push(entry);
+                }
+                Err(e) => {
+                    eprintln!("Invalid --peer argument: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
     // Generate the web access token (if one will be needed) into the config
     // BEFORE App::new clones it, so the token survives SIGUSR1 live reload
     // and open browser sessions keep working across reloads.
@@ -343,6 +457,10 @@ fn run_tui(cli: Cli) {
 
     // Start web UI server (if configured)
     app.start_web_from_config();
+
+    // Start opt-in peer-to-peer TLS server / initialize peer mode (if configured)
+    #[cfg(feature = "peer")]
+    app.start_peer_from_config();
 
     let root_id = match app.launch_root() {
         Ok(id) => id,
@@ -467,6 +585,10 @@ fn run_restored(restore_file: &str) {
 
     // Restart the web UI server (config preserved in saved state)
     app.start_web_from_config();
+
+    // Restart opt-in peer-to-peer listener / restore peer mode (peers preserved in saved state)
+    #[cfg(feature = "peer")]
+    app.start_peer_from_config();
 
     // For SIGUSR2: kill the old root child and respawn a fresh one in the same
     // session slot. This preserves the session ID, position, and sidebar order.

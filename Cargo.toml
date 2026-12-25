@@ -34,6 +34,10 @@ name = "tttt"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+peer = ["dep:iroh", "dep:ring", "dep:rustls-webpki"]
+
 [dependencies]
 tttt-pty = { path = "crates/tttt-pty" }
 tttt-log = { path = "crates/tttt-log" }
@@ -61,6 +65,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 rcgen = "0.13"
 rustls = "0.23"
 rustls-pemfile = "2"
+rustls-webpki = { version = "0.103", optional = true }
+iroh = { version = "1.7", optional = true }
+ring = { version = "0.17", optional = true }
 rand = "0.8"
 sha1 = "0.10"
 md-5 = "0.10"

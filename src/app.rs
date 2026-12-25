@@ -52,6 +52,10 @@ impl Drop for App {
         if let Some(ref dir) = self.agy_mcp_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+        #[cfg(feature = "peer")]
+        if let Some(handle) = self.peer_handle.take() {
+            handle.shutdown();
+        }
     }
 }
 
@@ -875,6 +879,18 @@ pub struct App {
     web_handle: Option<crate::web::WebHandle>,
     /// Active web-enable dialog state (Some while the modal is open).
     web_dialog: Option<WebDialog>,
+    /// Opt-in peer-to-peer registry (mutable at runtime via MCP tools).
+    #[cfg(feature = "peer")]
+    peer_registry: crate::peer::SharedPeerRegistry,
+    /// Incoming messages from authenticated peers waiting to be injected into the root session.
+    #[cfg(feature = "peer")]
+    peer_incoming_queue: crate::peer::SharedPeerIncomingQueue,
+    /// Resolved local peer configuration when peer mode is opted into.
+    #[cfg(feature = "peer")]
+    peer_local_config: Option<crate::peer::PeerLocalConfig>,
+    /// Running peer TLS server handle (Some when `--peer-port` is active).
+    #[cfg(feature = "peer")]
+    peer_handle: Option<crate::peer::PeerHandle>,
 }
 
 /// State of the `--inject-file` STARTUP handoff (FIX1b): held startup items
@@ -1056,6 +1072,14 @@ impl App {
             web_url: None,
             web_handle: None,
             web_dialog: None,
+            #[cfg(feature = "peer")]
+            peer_registry: Arc::new(Mutex::new(crate::peer::PeerRegistry::new(config.peers.clone()))),
+            #[cfg(feature = "peer")]
+            peer_incoming_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            #[cfg(feature = "peer")]
+            peer_local_config: None,
+            #[cfg(feature = "peer")]
+            peer_handle: None,
             config,
         }
     }
@@ -1158,6 +1182,91 @@ impl App {
         self.config.http_port = None;
         self.web_url = None;
         self.web_status = None;
+    }
+
+    /// Initialize opt-in iroh peer-to-peer mode and start the background
+    /// `iroh::Endpoint`. Queues startup status (EndpointId, ticket, auth mode)
+    /// or warnings for the root terminal.
+    #[cfg(feature = "peer")]
+    pub fn start_peer_from_config(&mut self) {
+        if !self.config.peer_enabled() {
+            return;
+        }
+        let local_cfg = match crate::peer::PeerLocalConfig::from_config(&self.config) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.queue_startup_message(format!("Warning: invalid peer configuration: {e}"));
+                return;
+            }
+        };
+        let instance_name = local_cfg.instance_name.clone();
+        let require_inbound = local_cfg.bind_port.is_some() || local_cfg.has_partial_mtls();
+        self.peer_local_config = Some(local_cfg.clone());
+
+        match crate::peer::start_peer_node(
+            local_cfg,
+            self.peer_registry.clone(),
+            self.sessions.clone(),
+            self.peer_incoming_queue.clone(),
+            require_inbound,
+        ) {
+            Ok(handle) => {
+                let id = handle.node.endpoint_id();
+                let auth_label = match handle.node.auth_policy {
+                    Some(crate::peer::ServerAuthPolicy::Mtls) => "mTLS",
+                    Some(crate::peer::ServerAuthPolicy::Psk) => "PSK",
+                    Some(crate::peer::ServerAuthPolicy::MtlsAndPsk) => "mTLS+PSK",
+                    None => "outbound-only",
+                };
+                self.queue_startup_message(format!(
+                    "Peer iroh node ({auth_label}) as '{instance_name}': {id}"
+                ));
+                if let Ok(ticket) = handle.node.ticket() {
+                    self.queue_startup_message(format!("Peer ticket: {ticket}"));
+                }
+                self.peer_handle = Some(handle);
+            }
+            Err(e) => {
+                self.queue_startup_message(format!(
+                    "Warning: failed to start iroh peer endpoint: {e}"
+                ));
+            }
+        }
+    }
+
+    /// Drain incoming messages from authenticated remote peers and queue them
+    /// for auto-injection into the root session (prefixed with `[PEER:<name>]`).
+    #[cfg(feature = "peer")]
+    fn drain_peer_incoming(&mut self) {
+        let messages: Vec<crate::peer::IncomingPeerMessage> = {
+            let mut q = self.peer_incoming_queue.lock().unwrap();
+            q.drain(..).collect()
+        };
+        if messages.is_empty() {
+            return;
+        }
+        let target_id = {
+            let mgr = self.sessions.lock().unwrap();
+            let list = mgr.list();
+            list.iter()
+                .find(|m| m.root)
+                .or_else(|| list.first())
+                .map(|m| m.id.clone())
+        }
+        .or_else(|| self.session_order.first().cloned());
+
+        let Some(target_id) = target_id else {
+            return;
+        };
+        for msg in messages {
+            let formatted = format!("[PEER:{}] {}", msg.from, msg.message);
+            let _ = self.logger.log_event(&LogEvent::new(
+                target_id.clone(),
+                LogDirection::Meta,
+                format!("[PEER-RECV] {formatted}").into_bytes(),
+            ));
+            self.queue_injection(&target_id, &formatted);
+        }
     }
 
     /// Inject queued startup messages into the root terminal's screen so
@@ -2086,8 +2195,10 @@ impl App {
             scratchpad: self.scratchpad.lock().unwrap().clone(),
             sidebar_messages: self.sidebar_messages.lock().unwrap().clone(),
             config: Config {
-                // Keep a change made at runtime through the MCP tool.
+                // Keep changes made at runtime through MCP tools.
                 compact_warn_percent: *self.compact_warn_percent.lock().unwrap(),
+                #[cfg(feature = "peer")]
+                peers: self.peer_registry.lock().unwrap().entries(),
                 ..self.config.clone()
             },
             screen_cols: self.screen_cols,
@@ -2388,6 +2499,8 @@ impl App {
                 }
             }
             self.check_compact_warning(Instant::now());
+            #[cfg(feature = "peer")]
+            self.drain_peer_incoming();
             // The next notification can become eligible on the same tick as
             // the previous submit. Finish that submit before writing more text.
             self.drain_pending_delayed_enters();
@@ -3915,6 +4028,12 @@ impl App {
                         let compact_warn_percent = self.compact_warn_percent.clone();
                         let startup_done_signal = self.startup_done_signal.clone();
                         let tui_tools_enabled = self.config.tui_tools;
+                        #[cfg(feature = "peer")]
+                        let peer_local_config = self.peer_local_config.clone();
+                        #[cfg(feature = "peer")]
+                        let peer_registry = self.peer_registry.clone();
+                        #[cfg(feature = "peer")]
+                        let peer_node = self.peer_handle.as_ref().map(|h| h.node.clone());
                         let screen_cols = self.screen_cols;
                         let screen_rows = self.screen_rows;
                         let (pty_cols, pty_rows) = self.pty_dims;
@@ -3958,6 +4077,16 @@ impl App {
                             if tui_tools_enabled {
                                 let tui_handler = TuiToolHandler::new(tui_state, sessions, screen_cols, screen_rows);
                                 composite.add_handler(Box::new(tui_handler));
+                            }
+
+                            #[cfg(feature = "peer")]
+                            if let Some(local_cfg) = peer_local_config {
+                                let peer_handler = crate::peer::mcp::PeerToolHandler::new(
+                                    local_cfg,
+                                    peer_registry,
+                                    peer_node,
+                                );
+                                composite.add_handler(Box::new(peer_handler));
                             }
 
                             if let Err(e) = handle_proxy_client(stream, &mut composite, "tttt") {
@@ -4453,6 +4582,14 @@ mod tests {
             web_url: None,
             web_handle: None,
             web_dialog: None,
+            #[cfg(feature = "peer")]
+            peer_registry: Arc::new(Mutex::new(crate::peer::PeerRegistry::new(config.peers.clone()))),
+            #[cfg(feature = "peer")]
+            peer_incoming_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            #[cfg(feature = "peer")]
+            peer_local_config: None,
+            #[cfg(feature = "peer")]
+            peer_handle: None,
             config,
         }
     }
@@ -5724,6 +5861,60 @@ mod tests {
             agy_dir
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "peer")]
+    #[test]
+    fn test_drain_peer_incoming_auto_injects_into_root_session() {
+        use std::os::fd::IntoRawFd;
+        let mut app = viewer_test_app();
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let backend = AnyPty::Restored(
+            tttt_pty::RestoredPty::from_raw_fd(pty.master.into_raw_fd(), None).unwrap(),
+        );
+        let mut root = PtySession::new("pty-1".into(), backend, "claude".into(), 80, 24);
+        root.set_root(true);
+        app.sessions.lock().unwrap().add_session(root).unwrap();
+        app.session_order.push("pty-1".into());
+
+        app.peer_incoming_queue
+            .lock()
+            .unwrap()
+            .push_back(crate::peer::IncomingPeerMessage {
+                from: "gpu-box".into(),
+                message: "training finished".into(),
+            });
+
+        app.drain_peer_incoming();
+
+        let (target, text) = app.pending_injection_queue.pop_front().unwrap();
+        assert_eq!(target, "pty-1");
+        assert_eq!(text, "[PEER:gpu-box] training finished");
+    }
+
+    #[cfg(feature = "peer")]
+    #[test]
+    fn test_prepare_reload_preserves_runtime_peer_registry() {
+        let app = viewer_test_app();
+        let remote_id = iroh::SecretKey::generate().public().to_string();
+        app.peer_registry
+            .lock()
+            .unwrap()
+            .upsert(crate::config::PeerEntry {
+                name: "runtime-peer".into(),
+                address: remote_id.clone(),
+                auth: Some(crate::config::PeerAuthMode::Psk),
+                psk: Some("k".into()),
+                psk_file: None,
+                ca_cert: None,
+                server_name: None,
+            })
+            .unwrap();
+
+        let saved = app.prepare_reload().unwrap();
+        assert_eq!(saved.config.peers.len(), 1);
+        assert_eq!(saved.config.peers[0].name, "runtime-peer");
+        assert_eq!(saved.config.peers[0].address, remote_id);
     }
 
     #[test]

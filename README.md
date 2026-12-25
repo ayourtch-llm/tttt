@@ -159,6 +159,63 @@ tttt --http-port 8080 --http-host 0.0.0.0 --htpasswd users.htpasswd -e "claude"
   `htpasswd`, `token`) and `TTTT_HTTP_PORT`/`TTTT_HTTP_HOST`/`TTTT_SECURE`
   env vars mirror the CLI flags
 
+### Peer-to-Peer Instance Communication via iroh (Opt-In, `--features peer`)
+
+> **Build flag**: Peer-to-peer support (including `iroh`, `--peer-*` CLI flags, `tttt peer` provisioning subcommands, and `tttt_peer_*` MCP tools) is compile-time gated behind the optional Cargo feature `peer` (`cargo build --features peer`). Default builds omit it completely.
+
+Multiple `tttt` instances (on the same machine, across a LAN, or behind NATs over the internet) can opt in to communicate directly over **[iroh](https://iroh.computer)** (peer-to-peer QUIC with automatic NAT traversal and relay fallback), allowing agents on different instances to send messages to each other (auto-injected into the target's root session as `[PEER:<name>] <message>`) and read each other's screens.
+
+Peer communication is **disabled by default** and refuses to accept inbound connections without authentication. Two mutually-authenticated modes are supported (or both together for defense-in-depth), both cryptographically bound to the active iroh QUIC connection's TLS exporter (`export_keying_material`) and both peers' `EndpointId`s:
+
+- **Mutual X.509 Certificate Auth (`mTLS`)**: both sides present CA-signed X.509 certificates and sign the channel-bound transcript (`--peer-ca`, `--peer-cert`, `--peer-key`).
+- **Pre-Shared Key (`PSK`)**: channel-bound mutual HMAC-SHA256 authentication (`--peer-psk-file`, `--peer-psk`, or `TTTT_PEER_PSK`).
+
+Built-in provisioning helpers:
+
+```bash
+# Optional: generate a persistent iroh secret key so each node keeps a stable EndpointId
+tttt peer gen-key --out ./box-a.key
+tttt peer gen-key --out ./box-b.key
+
+# Option A: Mutual certificate auth
+tttt peer init-ca --out-dir ./certs
+tttt peer gen-cert box-a --ca-cert ./certs/ca.pem --ca-key ./certs/ca.key.pem --out-dir ./certs
+tttt peer gen-cert box-b --ca-cert ./certs/ca.pem --ca-key ./certs/ca.key.pem --out-dir ./certs
+
+# Option B: Pre-shared key (mode 0600)
+tttt peer gen-psk --out ./peer.psk
+```
+
+Example launch (mTLS over iroh):
+
+```bash
+# On box-a (prints its iroh EndpointId and copy-pasteable tttt-peer:<ticket> on startup)
+tttt --peer-name box-a --peer-secret-key ./box-a.key \
+     --peer-ca ./certs/ca.pem --peer-cert ./certs/box-a.pem --peer-key ./certs/box-a.key.pem \
+     --peer box-b=<box-b-endpoint-id-or-ticket> -e "claude"
+
+# On box-b
+tttt --peer-name box-b --peer-secret-key ./box-b.key \
+     --peer-ca ./certs/ca.pem --peer-cert ./certs/box-b.pem --peer-key ./certs/box-b.key.pem \
+     --peer box-a=<box-a-endpoint-id-or-ticket> -e "agy"
+```
+
+Example launch (PSK over iroh, or LAN-only with `--peer-relay disabled`):
+
+```bash
+tttt --peer-name box-a --peer-secret-key ./box-a.key --peer-psk-file ./peer.psk \
+     --peer box-b=<box-b-endpoint-id-or-ticket> -e "claude"
+```
+
+Peers can also be configured in `tttt.toml` (`peer_name`, `peer_secret_key`, `peer_relay`, `peer_host`, `peer_port`, `peer_ca`, `peer_cert`, `peer_key`, `peer_psk_file`, `[[peers]]`) or env vars (`TTTT_PEER_*`), and added or removed dynamically at runtime via MCP tools (surviving `SIGUSR1`/`SIGUSR2` live reloads):
+
+- **`tttt_peer_list`** — Show this instance's iroh `EndpointId`, shareable `tttt-peer:<ticket>`, inbound status, and configured peers (secrets redacted)
+- **`tttt_peer_add`** / **`tttt_peer_remove`** — Register or remove peers at runtime by iroh `EndpointId` or `tttt-peer:<ticket>` (with optional per-peer `auth`, `psk`/`psk_file`, `ca_cert`, `server_name`)
+- **`tttt_peer_ping`** — Verify iroh connectivity and mutual authentication
+- **`tttt_peer_send`** — Send a message auto-injected into the remote peer's root session (`[PEER:<name>] ...`)
+- **`tttt_peer_list_sessions`** — List active terminal sessions on a remote peer
+- **`tttt_peer_get_screen`** — Read a remote peer's terminal screen (defaults to its root session)
+
 ## Architecture
 
 ```
