@@ -35,11 +35,12 @@ COPY --from=ghcr.io/ayourtch-llm/apchat:latest /usr/local/bin/apchat /usr/local/
 # Install lazy-install wrapper scripts for AI harnesses.
 # These wrappers install the real tool on first use rather than bundling
 # vendor packages in the image (EULA compliance).
-COPY docker/wrappers/claude  /usr/local/bin/claude
-COPY docker/wrappers/codex   /usr/local/bin/codex
-COPY docker/wrappers/gemini  /usr/local/bin/gemini
+COPY docker/wrappers/claude   /usr/local/bin/claude
+COPY docker/wrappers/codex    /usr/local/bin/codex
+COPY docker/wrappers/gemini   /usr/local/bin/gemini
 COPY docker/wrappers/opencode /usr/local/bin/opencode
-RUN chmod +x /usr/local/bin/claude /usr/local/bin/codex /usr/local/bin/gemini /usr/local/bin/opencode
+COPY docker/wrappers/agy      /usr/local/bin/agy
+RUN chmod +x /usr/local/bin/claude /usr/local/bin/codex /usr/local/bin/gemini /usr/local/bin/opencode /usr/local/bin/agy
 
 # Create the harness install directory and give the tttt user write access
 # so installs work without sudo at runtime

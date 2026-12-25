@@ -116,6 +116,9 @@ pub enum McpInjectStyle {
     Codex,
     /// opencode: merge the server in via the `OPENCODE_CONFIG_CONTENT` env var.
     Opencode,
+    /// Antigravity CLI (`agy`): pass `--add-dir <dir>` pointing at a generated
+    /// directory containing `.agents/mcp_config.json`.
+    Agy,
     /// No injection at all — even when the basename would normally trigger one.
     None,
 }
@@ -414,6 +417,7 @@ sidebar_width = 25
             ("claude", McpInjectStyle::Claude),
             ("codex", McpInjectStyle::Codex),
             ("opencode", McpInjectStyle::Opencode),
+            ("agy", McpInjectStyle::Agy),
             ("none", McpInjectStyle::None),
         ] {
             let parsed: Config =

@@ -49,6 +49,9 @@ impl Drop for App {
         if let Some(ref path) = self.mcp_socket_path {
             let _ = std::fs::remove_file(path);
         }
+        if let Some(ref dir) = self.agy_mcp_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -85,6 +88,32 @@ fn command_basename(cmd: &str) -> &str {
         .unwrap_or(cmd)
 }
 
+fn mcp_server_config_json(tttt_bin: &std::path::Path, mcp_socket: &str) -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": {
+            "tttt": {
+                "command": tttt_bin.to_string_lossy(),
+                "args": ["mcp-server", "--connect", mcp_socket]
+            }
+        }
+    })
+}
+
+fn write_agy_mcp_config_dir(
+    dir: &std::path::Path,
+    tttt_bin: &std::path::Path,
+    mcp_socket: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let agents_dir = dir.join(".agents");
+    std::fs::create_dir_all(&agents_dir)?;
+    let config = mcp_server_config_json(tttt_bin, mcp_socket);
+    std::fs::write(
+        agents_dir.join("mcp_config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )?;
+    Ok(())
+}
+
 fn codex_mcp_config_args(tttt_bin: &std::path::Path, mcp_socket: &str) -> Vec<String> {
     let command = serde_json::to_string(&tttt_bin.to_string_lossy()).unwrap();
     let server_args = serde_json::to_string(&vec!["mcp-server", "--connect", mcp_socket]).unwrap();
@@ -108,6 +137,9 @@ enum InjectStyle {
     Codex,
     /// opencode: server merged in via the OPENCODE_CONFIG_CONTENT env var.
     Opencode,
+    /// Antigravity CLI (`agy`): per-invocation `--add-dir <dir>` prepended,
+    /// pointing at a generated directory containing `.agents/mcp_config.json`.
+    Agy,
     /// No injection at all — even when the basename would normally trigger one.
     None,
     /// apchat: extra args from tmp/apchat.args / APCHAT_ARGS plus
@@ -123,6 +155,7 @@ fn effective_inject_style(style_override: Option<crate::config::McpInjectStyle>,
         Some(crate::config::McpInjectStyle::Claude) => InjectStyle::Claude,
         Some(crate::config::McpInjectStyle::Codex) => InjectStyle::Codex,
         Some(crate::config::McpInjectStyle::Opencode) => InjectStyle::Opencode,
+        Some(crate::config::McpInjectStyle::Agy) => InjectStyle::Agy,
         // An explicit "none" suppresses injection even when the basename is
         // "claude" — that is the point of an override.
         Some(crate::config::McpInjectStyle::None) => InjectStyle::None,
@@ -130,6 +163,7 @@ fn effective_inject_style(style_override: Option<crate::config::McpInjectStyle>,
             "claude" => InjectStyle::Claude,
             "opencode" => InjectStyle::Opencode,
             "codex" => InjectStyle::Codex,
+            "agy" => InjectStyle::Agy,
             basename if basename.contains("apchat") => InjectStyle::Apchat,
             _ => InjectStyle::None,
         },
@@ -146,6 +180,7 @@ fn build_root_injection_args(
     root_args: &[String],
     config_path: &str,
     codex_config_args: &[String],
+    agy_mcp_dir: &str,
     apchat_mcp_server_cmd: Option<&str>,
     apchat_extra_args: &[String],
 ) -> Vec<String> {
@@ -171,6 +206,22 @@ fn build_root_injection_args(
         InjectStyle::Opencode => {
             // No argv change: opencode reads the server from the
             // OPENCODE_CONFIG_CONTENT env var set by the caller.
+        }
+        InjectStyle::Agy => {
+            // Antigravity CLI (`agy`) discovers workspace MCP configs from
+            // `.agents/mcp_config.json` inside directories passed via `--add-dir`.
+            // Prepend `--add-dir <dir>` (which is repeatable) so global flags come
+            // before any positional arguments or subcommands while keeping any
+            // user-supplied `--add-dir` workspace paths intact.
+            let already_present = !agy_mcp_dir.is_empty()
+                && args
+                    .iter()
+                    .any(|a| a == agy_mcp_dir || a.ends_with(&format!("={agy_mcp_dir}")));
+            if !agy_mcp_dir.is_empty() && !already_present {
+                let mut config_args = vec!["--add-dir".to_string(), agy_mcp_dir.to_string()];
+                config_args.extend(args);
+                args = config_args;
+            }
         }
         InjectStyle::Apchat => {
             args.extend(apchat_extra_args.iter().cloned());
@@ -743,6 +794,9 @@ pub struct App {
     mcp_listener: Option<UnixListener>,
     /// Path to the MCP proxy socket.
     pub mcp_socket_path: Option<String>,
+    /// Temporary workspace directory created for Antigravity CLI (`agy`) MCP
+    /// injection (`/tmp/tttt-agy-mcp-<pid>`), removed on drop.
+    agy_mcp_dir: Option<std::path::PathBuf>,
     /// Whether the server terminal needs a render.
     server_render_dirty: bool,
     /// Last root session screen + status, captured on exit for diagnostics.
@@ -968,6 +1022,7 @@ impl App {
             socket_path: None,
             mcp_listener: None,
             mcp_socket_path: None,
+            agy_mcp_dir: None,
             server_render_dirty: false,
             last_root_screen: None,
             first_dirty_time: None,
@@ -1414,18 +1469,25 @@ impl App {
         let tttt_bin = std::env::current_exe()
             .unwrap_or_else(|_| std::path::PathBuf::from("tttt"));
 
-        let config = serde_json::json!({
-            "mcpServers": {
-                "tttt": {
-                    "command": tttt_bin.to_string_lossy(),
-                    "args": ["mcp-server", "--connect", mcp_socket]
-                }
-            }
-        });
+        let config = mcp_server_config_json(&tttt_bin, mcp_socket);
 
         let config_path = format!("/tmp/tttt-mcp-config-{}.json", std::process::id());
         std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
         Ok(config_path)
+    }
+
+    /// Generate a temporary workspace directory containing
+    /// `.agents/mcp_config.json` for Antigravity CLI (`agy`), passed via
+    /// `--add-dir <dir>` so `~/.gemini/config/mcp_config.json` stays untouched.
+    pub fn generate_agy_mcp_config_dir(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let mcp_socket = self.mcp_socket_path.as_ref()
+            .ok_or("MCP listener not started")?;
+        let tttt_bin = std::env::current_exe()
+            .unwrap_or_else(|_| std::path::PathBuf::from("tttt"));
+
+        let dir_path = format!("/tmp/tttt-agy-mcp-{}", std::process::id());
+        write_agy_mcp_config_dir(std::path::Path::new(&dir_path), &tttt_bin, mcp_socket)?;
+        Ok(dir_path)
     }
 
     /// Generate the opencode MCP config JSON content for the OPENCODE_CONFIG_CONTENT
@@ -1724,7 +1786,7 @@ impl App {
                     match self.generate_mcp_config() {
                         Ok(config_path) => {
                             args = build_root_injection_args(
-                                style, &self.config.root_args, &config_path, &[], None, &[],
+                                style, &self.config.root_args, &config_path, &[], "", None, &[],
                             );
                         }
                         Err(e) => eprintln!(
@@ -1755,12 +1817,29 @@ impl App {
                     match self.generate_codex_mcp_config_args() {
                         Ok(config_args) => {
                             args = build_root_injection_args(
-                                style, &self.config.root_args, "", &config_args, None, &[],
+                                style, &self.config.root_args, "", &config_args, "", None, &[],
                             );
                         }
                         Err(e) => eprintln!(
                             "Warning: failed to generate codex MCP config ({}); \
                              starting root agent without mcp_servers.tttt overrides",
+                            e
+                        ),
+                    }
+                }
+                InjectStyle::Agy => {
+                    // Antigravity CLI (`agy`) discovers `.agents/mcp_config.json`
+                    // from directories added via `--add-dir`.
+                    match self.generate_agy_mcp_config_dir() {
+                        Ok(agy_dir) => {
+                            self.agy_mcp_dir = Some(std::path::PathBuf::from(&agy_dir));
+                            args = build_root_injection_args(
+                                style, &self.config.root_args, "", &[], &agy_dir, None, &[],
+                            );
+                        }
+                        Err(e) => eprintln!(
+                            "Warning: failed to generate agy MCP config ({}); \
+                             starting root agent without --add-dir",
                             e
                         ),
                     }
@@ -1806,7 +1885,7 @@ impl App {
                         mcp_socket.as_str(),
                     ]);
                     args = build_root_injection_args(
-                        style, &self.config.root_args, "", &[], Some(&mcp_server_cmd), &extra_args,
+                        style, &self.config.root_args, "", &[], "", Some(&mcp_server_cmd), &extra_args,
                     );
                 }
                 InjectStyle::None => {}
@@ -4340,6 +4419,7 @@ mod tests {
             socket_path: None,
             mcp_listener: None,
             mcp_socket_path: None,
+            agy_mcp_dir: None,
             server_render_dirty: false,
             last_root_screen: None,
             first_dirty_time: None,
@@ -5324,6 +5404,10 @@ mod tests {
             effective_inject_style(Some(McpInjectStyle::Codex), "my-codex-wrapper"),
             InjectStyle::Codex
         );
+        assert_eq!(
+            effective_inject_style(Some(McpInjectStyle::Agy), "my-agy-wrapper"),
+            InjectStyle::Agy
+        );
     }
 
     #[test]
@@ -5333,25 +5417,28 @@ mod tests {
         assert_eq!(effective_inject_style(None, "/opt/homebrew/bin/claude"), InjectStyle::Claude);
         assert_eq!(effective_inject_style(None, "opencode"), InjectStyle::Opencode);
         assert_eq!(effective_inject_style(None, "codex"), InjectStyle::Codex);
+        assert_eq!(effective_inject_style(None, "agy"), InjectStyle::Agy);
+        assert_eq!(effective_inject_style(None, "/Users/me/.local/bin/agy"), InjectStyle::Agy);
         assert_eq!(effective_inject_style(None, "apchat"), InjectStyle::Apchat);
         assert_eq!(effective_inject_style(None, "/opt/apchat/bin/apchat"), InjectStyle::Apchat);
         // A wrapper basename matches nothing: no injection.
         assert_eq!(effective_inject_style(None, "/some/wrapper.sh"), InjectStyle::None);
         assert_eq!(effective_inject_style(None, "codex-wrapper"), InjectStyle::None);
+        assert_eq!(effective_inject_style(None, "agy-wrapper"), InjectStyle::None);
     }
 
     #[test]
     fn test_build_root_args_claude_style_appends_mcp_config() {
         // AC 2: the child receives --mcp-config <path>.
         let args = build_root_injection_args(
-            InjectStyle::Claude, &["--verbose".to_string()], "/tmp/tttt-mcp-config-42.json", &[], None, &[],
+            InjectStyle::Claude, &["--verbose".to_string()], "/tmp/tttt-mcp-config-42.json", &[], "", None, &[],
         );
         assert_eq!(args, vec!["--verbose", "--mcp-config", "/tmp/tttt-mcp-config-42.json"]);
 
         // The guard stays: an explicit --mcp-config in the user's args wins.
         let args = build_root_injection_args(
             InjectStyle::Claude, &["--mcp-config".to_string(), "/own.json".to_string()],
-            "/tmp/tttt-mcp-config-42.json", &[], None, &[],
+            "/tmp/tttt-mcp-config-42.json", &[], "", None, &[],
         );
         assert_eq!(args, vec!["--mcp-config", "/own.json"]);
     }
@@ -5359,7 +5446,7 @@ mod tests {
     #[test]
     fn test_build_root_args_none_style_changes_nothing() {
         // AC 3: no --mcp-config is added for any style-None case.
-        let args = build_root_injection_args(InjectStyle::None, &["--verbose".to_string()], "", &[], None, &[]);
+        let args = build_root_injection_args(InjectStyle::None, &["--verbose".to_string()], "", &[], "", None, &[]);
         assert_eq!(args, vec!["--verbose"]);
     }
 
@@ -5369,7 +5456,7 @@ mod tests {
             std::path::Path::new("/opt/tttt"), "/tmp/tttt-mcp-42.sock",
         );
         let args = build_root_injection_args(
-            InjectStyle::Codex, &["prompt".to_string()], "", &codex_args, None, &[],
+            InjectStyle::Codex, &["prompt".to_string()], "", &codex_args, "", None, &[],
         );
         assert_eq!(args.len(), 5);
         assert_eq!(&args[0..2], &[codex_args[0].clone(), codex_args[1].clone()][..]);
@@ -5381,15 +5468,74 @@ mod tests {
         // The guard stays: existing mcp_servers.tttt args win.
         let args = build_root_injection_args(
             InjectStyle::Codex, &["--config".to_string(), "mcp_servers.tttt.command=/own".to_string()],
-            "", &codex_args, None, &[],
+            "", &codex_args, "", None, &[],
         );
         assert_eq!(args.len(), 2);
     }
 
     #[test]
+    fn test_build_root_args_agy_style_prepends_add_dir() {
+        let args = build_root_injection_args(
+            InjectStyle::Agy,
+            &["--add-dir".to_string(), "/other/repo".to_string(), "-p".to_string(), "hi".to_string()],
+            "",
+            &[],
+            "/tmp/tttt-agy-mcp-42",
+            None,
+            &[],
+        );
+        assert_eq!(
+            args,
+            vec!["--add-dir", "/tmp/tttt-agy-mcp-42", "--add-dir", "/other/repo", "-p", "hi"]
+        );
+
+        // Guard against duplicate injection of the same directory.
+        let args = build_root_injection_args(
+            InjectStyle::Agy,
+            &["--add-dir".to_string(), "/tmp/tttt-agy-mcp-42".to_string()],
+            "",
+            &[],
+            "/tmp/tttt-agy-mcp-42",
+            None,
+            &[],
+        );
+        assert_eq!(args, vec!["--add-dir", "/tmp/tttt-agy-mcp-42"]);
+
+        let args = build_root_injection_args(
+            InjectStyle::Agy,
+            &["--add-dir=/tmp/tttt-agy-mcp-42".to_string()],
+            "",
+            &[],
+            "/tmp/tttt-agy-mcp-42",
+            None,
+            &[],
+        );
+        assert_eq!(args, vec!["--add-dir=/tmp/tttt-agy-mcp-42"]);
+    }
+
+    #[test]
+    fn test_agy_mcp_config_dir_writes_agents_mcp_config_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_agy_mcp_config_dir(
+            tmp.path(),
+            std::path::Path::new("/opt/tttt bin/tttt"),
+            "/tmp/tttt-mcp-42.sock",
+        )
+        .unwrap();
+
+        let content = std::fs::read_to_string(tmp.path().join(".agents/mcp_config.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(json["mcpServers"]["tttt"]["command"], "/opt/tttt bin/tttt");
+        assert_eq!(
+            json["mcpServers"]["tttt"]["args"],
+            serde_json::json!(["mcp-server", "--connect", "/tmp/tttt-mcp-42.sock"])
+        );
+    }
+
+    #[test]
     fn test_build_root_args_apchat_style_appends_extra_and_mcp_server() {
         let args = build_root_injection_args(
-            InjectStyle::Apchat, &["base".to_string()], "", &[],
+            InjectStyle::Apchat, &["base".to_string()], "", &[], "",
             Some("\"/opt/tttt\" mcp-server --connect /tmp/s.sock"), &["--extra".to_string()],
         );
         assert_eq!(args, vec![
@@ -5398,7 +5544,7 @@ mod tests {
 
         // The guard stays: an existing mcp-server arg wins.
         let args = build_root_injection_args(
-            InjectStyle::Apchat, &["--mcp-server".to_string(), "/own".to_string()], "", &[],
+            InjectStyle::Apchat, &["--mcp-server".to_string(), "/own".to_string()], "", &[], "",
             Some("\"/opt/tttt\" mcp-server --connect /tmp/s.sock"), &[],
         );
         assert_eq!(args, vec!["--mcp-server", "/own"]);
@@ -5526,10 +5672,66 @@ mod tests {
     }
 
     #[test]
+    fn test_spawn_root_backend_agy_style_writes_dir_and_passes_add_dir() {
+        let dir = std::env::temp_dir().join(format!("tttt-inject-agy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recorder = dir.join("agy");
+        std::fs::write(
+            &recorder,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$3\"\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let agy_dir = format!("/tmp/tttt-agy-mcp-{}", std::process::id());
+        let record = dir.join("argv.txt");
+
+        {
+            let mut app = viewer_test_app();
+            app.config.root_command = recorder.to_string_lossy().to_string();
+            app.config.work_dir = dir.clone();
+            app.config.root_args = vec![record.to_string_lossy().to_string()];
+            app.mcp_socket_path = Some(format!("/tmp/tttt-test-agy-{}.sock", std::process::id()));
+
+            std::fs::remove_dir_all(&agy_dir).ok();
+
+            let mut backend = app.spawn_root_backend(80, 24).unwrap();
+            for _ in 0..50 {
+                if record.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let _ = tttt_pty::PtyBackend::kill(&mut backend);
+
+            let cfg_file = std::path::Path::new(&agy_dir).join(".agents/mcp_config.json");
+            assert!(cfg_file.exists(), "expected {} to exist after agy injection", cfg_file.display());
+            let argv = std::fs::read_to_string(&record)
+                .unwrap_or_else(|e| panic!("fake child never wrote {}: {}", record.display(), e));
+            let lines: Vec<&str> = argv.lines().collect();
+            assert_eq!(lines.get(0), Some(&"--add-dir"));
+            assert_eq!(lines.get(1), Some(&agy_dir.as_str()));
+            assert_eq!(lines.get(2), Some(&record.to_string_lossy().as_ref()));
+        }
+
+        // App::drop cleans up the generated temp directory.
+        assert!(
+            !std::path::Path::new(&agy_dir).exists(),
+            "expected {} to be cleaned up on App drop",
+            agy_dir
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn test_command_basename_bare_invocation() {
         assert_eq!(command_basename("codex"), "codex");
         assert_eq!(command_basename("claude"), "claude");
         assert_eq!(command_basename("opencode"), "opencode");
+        assert_eq!(command_basename("agy"), "agy");
     }
 
     #[test]
@@ -5537,6 +5739,7 @@ mod tests {
         assert_eq!(command_basename("/opt/homebrew/bin/codex"), "codex");
         assert_eq!(command_basename("./claude"), "claude");
         assert_eq!(command_basename("/usr/local/bin/opencode"), "opencode");
+        assert_eq!(command_basename("/Users/me/.local/bin/agy"), "agy");
     }
 
     #[test]

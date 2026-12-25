@@ -1,0 +1,17 @@
+#!/bin/bash
+# Lazy-install wrapper for Google Antigravity CLI (agy)
+# Installs on first use, then passes through to the real binary.
+set -e
+
+REAL_BIN="$HOME/.local/bin/agy"
+
+if [ ! -x "$REAL_BIN" ]; then
+    echo "Google Antigravity CLI not found. Installing agy..."
+    curl -fsSL https://antigravity.google/cli/install.sh | bash
+    if [ ! -x "$REAL_BIN" ]; then
+        echo "Error: agy binary not found at $REAL_BIN after install" >&2
+        exit 1
+    fi
+fi
+
+exec "$REAL_BIN" "$@"
